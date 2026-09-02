@@ -55,7 +55,7 @@ class ModelSpec:
 MODEL_SPECS: dict[str, ModelSpec] = {
     "encoder": ModelSpec("ptv3_encoder.onnx", ["trt"], True),
     "seg3d_head": ModelSpec("ptv3_seg3d_head.onnx", ["trt"], True),
-    "det3d_head": ModelSpec("ptv3_det3d_head.onnx", ["cuda:0", "cpu"], False),
+    "det3d_head": ModelSpec("ptv3_det3d_head.onnx", ["trt", "cuda:0", "cpu"], False),
 }
 
 

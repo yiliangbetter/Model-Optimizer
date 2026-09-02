@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
 LIDAR_DIR = "data/LIDAR_CONCAT"
+CUSTOM_OP_DOMAIN = "autoware"
 MODEL_DIRS = ("encoder", "seg3d_head", "det3d_head")
 
 
@@ -112,7 +113,10 @@ def make_encoder_session(encoder_onnx: Path, trt_plugins: Sequence[Path]):
     Returns:
         An ``onnxruntime.InferenceSession`` bound to the TensorRT EP.
     """
+    import onnx
     import onnxruntime as ort
+
+    from modelopt.onnx.trt_utils import set_trt_plugin_domain
 
     if "TensorrtExecutionProvider" not in ort.get_available_providers():
         raise RuntimeError(
@@ -120,11 +124,31 @@ def make_encoder_session(encoder_onnx: Path, trt_plugins: Sequence[Path]):
             "contains 'autoware' domain custom ops. Install onnxruntime-gpu built with "
             "TensorRT support and make TensorRT's lib/ visible via LD_LIBRARY_PATH."
         )
+
+    # ONNX Runtime resolves every op against its registered domains before any
+    # execution provider gets to claim a node, so the 'autoware' ops are
+    # rejected at load time. Moving them to the 'trt.plugins' domain is what
+    # tells ORT to hand them straight to TensorRT, which resolves them through
+    # the plugin libraries below.
+    model = onnx.load(str(encoder_onnx))
+    custom_ops = sorted(
+        {node.op_type for node in model.graph.node if node.domain == CUSTOM_OP_DOMAIN}
+    )
+    if custom_ops:
+        model = set_trt_plugin_domain(model, custom_ops)
+        del model.opset_import[
+            next(
+                index
+                for index, opset in enumerate(model.opset_import)
+                if opset.domain == CUSTOM_OP_DOMAIN
+            )
+        ]
+
     provider_options = {
         "trt_extra_plugin_lib_paths": ",".join(str(path) for path in trt_plugins),
     }
     return ort.InferenceSession(
-        str(encoder_onnx),
+        model.SerializeToString(),
         providers=[
             ("TensorrtExecutionProvider", provider_options),
             "CUDAExecutionProvider",
