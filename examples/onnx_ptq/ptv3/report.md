@@ -90,25 +90,51 @@ sample because snapshots land at phase boundaries, after per-iteration arrays
 have returned to the pool. `cupy_pool_reserved_bytes` is the field that tracks
 staging cost.
 
-## 3. Accuracy — unaffected
+## 3. Accuracy — moderate, and metric choice changes the story
 
 Absolute error means little without the baseline's own scale, which the JSON
-report does not currently record. Normalized against baseline RMS:
+report does not record. Different normalizations disagree by a factor of three
+on this model, so all of them are given rather than one flattering pick:
 
-| Output | Shape | Baseline RMS | Baseline abs max | Mean abs err | Err / RMS | Cosine |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `point_feat_0` | 81350 × 32 | 51.43 | 1292.0 | 2.256 | 4.39% | 0.998348 |
-| `point_feat_1` | 38398 × 64 | 37.99 | 668.5 | 1.973 | 5.19% | 0.997553 |
-| `point_feat_2` | 15640 × 128 | 38.77 | 848.5 | 2.112 | 5.45% | 0.997374 |
-| `point_feat_3` | 6002 × 256 | 34.43 | 970.0 | 2.382 | 6.92% | 0.996034 |
-| `point_feat_4` | 2302 × 512 | 23.59 | 655.0 | 1.354 | 5.74% | 0.996618 |
+| Output | Shape | Relative L2 | Mean-magnitude | SNR | Cosine |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `point_feat_0` | 81350 × 32 | 5.75% | 21.58% | 24.81 dB | 0.99835 |
+| `point_feat_1` | 38398 × 64 | 7.02% | 12.81% | 23.08 dB | 0.99755 |
+| `point_feat_2` | 15640 × 128 | 7.31% | 14.51% | 22.72 dB | 0.99737 |
+| `point_feat_3` | 6002 × 256 | 9.05% | 18.24% | 20.87 dB | 0.99603 |
+| `point_feat_4` | 2302 × 512 | 8.40% | 13.88% | 21.51 dB | 0.99662 |
 
-~5% of RMS with cosine similarity ≥ 0.996 is unremarkable for INT8 PTQ. The raw
-`max_abs` figures (up to 31.5) look alarming only until you note that feature
-magnitudes reach 1292.
+Definitions, because the gap between the two relative columns is large:
 
-Downstream detection and segmentation quality remains unvalidated; these are
-encoder-output metrics on calibration frames, not task accuracy.
+- **Relative L2** — `‖baseline − candidate‖₂ / ‖baseline‖₂`. Numerator and
+  denominator are the same statistic, so this is the fairest single summary.
+- **Mean-magnitude** — `mean|Δ| / mean|baseline|`. Compares typical error to
+  typical value, which is what a reader intuitively wants.
+- **SNR** — `20·log₁₀(‖baseline‖₂ / ‖Δ‖₂)`.
+
+The three-fold spread is a property of the data, not a mistake: PTv3 encoder
+outputs are heavy-tailed, with RMS running **2.4–4.9× the mean absolute value**
+(`point_feat_0` has mean |x| = 10.5 but abs max = 1292). Any metric with RMS in
+the denominator is dominated by a few large activations and reports a small
+number; any metric normalized by mean magnitude reports a large one.
+
+**5.8–9.1% relative L2 / 21–25 dB SNR is a moderate degradation** — plausible
+for INT8 PTQ without per-channel or percentile-calibrated scales, but not
+negligible, and notably worse for the deeper stages (`point_feat_3` is the
+weakest at 9.05%). Cosine similarity ≥ 0.996 confirms directions are largely
+preserved, i.e. the error is broadband noise rather than structural corruption.
+
+There is also a small systematic bias: `mean(baseline − candidate)` is +0.483
+for `point_feat_0` (~4.6% of its mean magnitude) and slightly negative for the
+other four, so the candidate is not merely noisier but marginally offset.
+
+An earlier version of this report quoted 4.4–6.9% using `mean|Δ| / RMS`. That
+ratio mixes an L1 numerator with an L2 denominator and understates the error on
+a heavy-tailed distribution; it is superseded by the table above.
+
+Downstream detection and segmentation quality remains unvalidated. These are
+encoder-output metrics on a single calibration frame, not task accuracy, and
+they cannot tell you whether the heads tolerate this drift.
 
 ## 4. Root cause — the encoder is not GEMM-bound
 
@@ -141,8 +167,9 @@ This is a property of the model, not a defect in the quantization pipeline.
 3. **Re-measure per stage before broadening scope.** The whole-graph result gives
    no signal about which individual stages would benefit.
 4. **Validate task accuracy on a labeled split** before drawing any accuracy
-   conclusion. The ~5% figure here is encoder-output drift on calibration
-   frames.
+   conclusion. The 5.8–9.1% figure here is encoder-output drift on a single
+   calibration frame, and the deeper stages degrade most — which is where the
+   detection and segmentation heads read from.
 
 ## 6. Known gap in the report format
 
@@ -150,18 +177,22 @@ This is a property of the model, not a defect in the quantization pipeline.
 baseline magnitude over all elements whose baseline is nonzero, and PTv3
 encoder outputs contain many *near*-zero values, so tiny denominators dominate:
 
-| Output | Reported `max_relative` | Actual err / RMS | Exactly-zero elements |
+| Output | Reported `max_relative` | Actual relative L2 | Exactly-zero elements |
 | --- | ---: | ---: | ---: |
-| `point_feat_0` | 1,334 | 4.39% | 47 of 2,603,200 |
-| `point_feat_1` | 86,337 | 5.19% | 89 of 2,457,472 |
-| `point_feat_2` | 54,847 | 5.45% | 62 of 2,001,920 |
-| `point_feat_3` | 62,721 | 6.92% | 72 of 1,536,512 |
-| `point_feat_4` | 22,911 | 5.74% | 88 of 1,178,624 |
+| `point_feat_0` | 1,334 | 5.75% | 47 of 2,603,200 |
+| `point_feat_1` | 86,337 | 7.02% | 89 of 2,457,472 |
+| `point_feat_2` | 54,847 | 7.31% | 62 of 2,001,920 |
+| `point_feat_3` | 62,721 | 9.05% | 72 of 1,536,512 |
+| `point_feat_4` | 22,911 | 8.40% | 88 of 1,178,624 |
 
 Excluding exactly-zero baselines removed only 47–89 elements per tensor and did
 not fix the metric. It needs either a magnitude floor tied to tensor scale, or
-replacement with the normalized error and cosine similarity used in section 3 —
-both of which had to be computed by hand to interpret this run.
+replacement with the relative L2 error, SNR and cosine similarity used in
+section 3 — all of which had to be computed by hand to interpret this run.
+
+The report also records no baseline scale at all, which is why section 3 needed
+a separate script. Emitting per-tensor RMS and mean magnitude alongside the
+error would make `benchmark.json` self-contained.
 
 ## Reproduction
 
