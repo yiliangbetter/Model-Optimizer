@@ -125,3 +125,43 @@ Quantization here is calibration-only; no accuracy evaluation is included. PTv3
 detection and segmentation quality should be validated on a T4dataset split
 before the quantized models replace the FP16 ones, and per-node exclusions added
 if a specific stage proves sensitive.
+
+## TensorRT benchmark comparison
+
+`benchmark.py` builds matched TensorRT engines from the FP16 and quantized ONNX
+graphs, replays the same preprocessed `.npz` frames, and writes a JSON report.
+The timed region is device-only: CUDA events are recorded around TensorRT's
+`execute_async_v3` on the inference stream. Host loading and input transfers are
+outside the reported GPU latency. Warm-up iterations are discarded.
+
+For the encoder quantization shown above:
+
+```bash
+python benchmark.py \
+  --baseline-dir "$HOME/autoware_data/ml_models/ptv3" \
+  --quantized-dir data/ptv3_quantized_int8 \
+  --calibration-dir data/ptv3_calibration \
+  --models encoder \
+  --trt-plugins "$HOME/autoware_data/plugins/libautoware_tensorrt_plugins.so" \
+  --max-frames 64 \
+  --warmup 10 \
+  --iterations 100 \
+  --output-dir data/ptv3_benchmark_int8
+```
+
+The report contains min/mean/p50/p90/p99/max GPU milliseconds, GPU frames per
+second, engine/device memory usage, quantized speedup, and output tensor
+differences. Runtime GPU memory is sampled before execution, after warm-up, and
+after timed iterations; the TensorRT engine footprint is reported separately.
+CuPy's cached blocks are released before each variant's first sample so the
+baseline and candidate memory numbers stay comparable.
+
+`max_relative` is computed only over elements whose baseline value is nonzero,
+and `relative_elements` / `zero_baseline_elements` report that coverage. PTv3
+head outputs are sparse, so dividing by a near-zero floor would turn every
+exact zero into a huge outlier that hides real drift; `max_relative` is `null`
+when a tensor's baseline is entirely zero.
+
+Use a separate labeled validation/test split for accuracy metrics; calibration
+batches measure runtime and numerical drift only. Add `--reuse-engines` to
+benchmark existing engines without rebuilding them.
