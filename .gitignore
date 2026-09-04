@@ -78,3 +78,6 @@ AGENTS.override.md
 
 # Claude Code runtime lock (ephemeral process state — never commit)
 .claude/scheduled_tasks.lock
+
+# ONNX external-data spill from shape inference / autotune model exports
+*.data

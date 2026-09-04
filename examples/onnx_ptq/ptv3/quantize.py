@@ -27,18 +27,21 @@ from __future__ import annotations
 import argparse
 import shutil
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import onnx
+from autotune_frames import frame_shaped_autotune, median_frame
 from onnxruntime.quantization.calibrate import CalibrationDataReader
 
 from modelopt.onnx.quantization import quantize
+from modelopt.onnx.quantization.autotune.utils import MODE_PRESETS
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,38 @@ class Args:
     calibration_method: str
     trt_plugins: list[Path] = field(default_factory=list)
     high_precision_dtype: str = "fp16"
+    autotune_mode: str | None = None
+    autotune_output_dir: Path | None = None
+    autotune_frame: Path | None = None
+
+
+@contextmanager
+def autotune_settings(name: str, calibration_dir: Path, args: Args) -> Iterator[dict[str, Any]]:
+    """Yield the autotune keyword arguments for one sub-graph, frame replay installed.
+
+    Args:
+        name: Key into :data:`MODEL_SPECS`.
+        calibration_dir: Per-frame batches for this sub-graph.
+        args: Resolved command line arguments.
+    """
+    if args.autotune_mode is None:
+        yield {}
+        return
+
+    preset = MODE_PRESETS[args.autotune_mode]
+    frame = args.autotune_frame or median_frame(calibration_dir)
+    output_dir = args.autotune_output_dir
+    print(f"Autotune: {args.autotune_mode} preset {preset}, replaying {frame.name}")
+
+    reader = FrameCalibrationReader(calibration_dir, args.model_dir / MODEL_SPECS[name].filename)
+    with frame_shaped_autotune(reader.load(frame)):
+        yield {
+            "autotune": True,
+            "autotune_num_schemes_per_region": preset["schemes_per_region"],
+            "autotune_warmup_runs": preset["warmup_runs"],
+            "autotune_timing_runs": preset["timing_runs"],
+            "autotune_output_dir": str(output_dir / name) if output_dir else None,
+        }
 
 
 def quantize_model(name: str, args: Args) -> Path:
@@ -151,7 +186,10 @@ def quantize_model(name: str, args: Args) -> Path:
     # Quantization runs shape inference through onnx.shape_inference.infer_shapes_path,
     # which rewrites the model it is given in place. Stage a copy so the deployed
     # artifacts under the model directory are never touched.
-    with tempfile.TemporaryDirectory(prefix="ptv3_ptq_") as staging:
+    with (
+        tempfile.TemporaryDirectory(prefix="ptv3_ptq_") as staging,
+        autotune_settings(name, calibration_dir, args) as autotune_kwargs,
+    ):
         staged_path = Path(staging) / spec.filename
         shutil.copy2(onnx_path, staged_path)
         quantize(
@@ -163,6 +201,7 @@ def quantize_model(name: str, args: Args) -> Path:
             trt_plugins=[str(path) for path in args.trt_plugins] or None,
             high_precision_dtype=args.high_precision_dtype,
             output_path=str(output_path),
+            **autotune_kwargs,
         )
     return output_path
 
@@ -212,6 +251,31 @@ def parse_args() -> Args:
         default="fp16",
         help="Precision kept for non-quantized regions; Autoware deploys PTv3 in FP16",
     )
+    parser.add_argument(
+        "--autotune",
+        nargs="?",
+        const="default",
+        choices=tuple(MODE_PRESETS),
+        dest="autotune_mode",
+        help=(
+            "Let Autotune choose Q/DQ placements from TensorRT runtimes instead of "
+            "quantizing every supported op. Presets set schemes per region and "
+            "benchmark runs; 'extensive' searches hardest and takes longest"
+        ),
+    )
+    parser.add_argument(
+        "--autotune-output-dir",
+        type=Path,
+        help="Where Autotune writes its state, pattern cache and per-region logs",
+    )
+    parser.add_argument(
+        "--autotune-frame",
+        type=Path,
+        help=(
+            "Calibration batch whose shapes and values Autotune benchmarks "
+            "(default: the batch of median size)"
+        ),
+    )
     parsed = parser.parse_args()
     models = list(MODEL_SPECS) if "all" in parsed.models else parsed.models
     return Args(
@@ -223,6 +287,11 @@ def parse_args() -> Args:
         calibration_method=parsed.calibration_method,
         trt_plugins=[path.expanduser() for path in parsed.trt_plugins],
         high_precision_dtype=parsed.high_precision_dtype,
+        autotune_mode=parsed.autotune_mode,
+        autotune_output_dir=(
+            parsed.autotune_output_dir.expanduser() if parsed.autotune_output_dir else None
+        ),
+        autotune_frame=parsed.autotune_frame.expanduser() if parsed.autotune_frame else None,
     )
 
 

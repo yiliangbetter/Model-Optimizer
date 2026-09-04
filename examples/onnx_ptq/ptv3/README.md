@@ -106,6 +106,52 @@ Model Optimizer runs shape inference through `onnx.shape_inference.infer_shapes_
 which rewrites the model it is handed in place, and the deployed artifacts under
 `--model-dir` should not be modified.
 
+### Letting Autotune choose the Q/DQ placement
+
+By default every supported op gets Q/DQ nodes. `--autotune` instead has Model
+Optimizer search for a placement, scoring candidates by building a TensorRT
+engine and timing it:
+
+```bash
+python quantize.py \
+  --model-dir $HOME/autoware_data/ml_models/ptv3 \
+  --calibration-dir data/ptv3_calibration \
+  --output-dir data/ptv3_quantized_int8_autotune \
+  --models encoder \
+  --quantize-mode int8 \
+  --autotune extensive \
+  --autotune-output-dir data/ptv3_autotune_extensive \
+  --trt-plugins $HOME/autoware_data/plugins/libautoware_tensorrt_plugins.so
+```
+
+The mode presets trade search breadth for time — `quick`, `default` and
+`extensive` set schemes per region pattern to 30, 50 and 200. PTv3's encoder
+discovers 1224 regions that collapse to 86 distinct patterns, so those cost
+roughly 1500, 2000 and 4000 engine builds. Autotune writes its state, pattern
+cache and per-region logs under `--autotune-output-dir`, and resumes from that
+state file if a run is interrupted.
+
+Autotune benchmarks a workload, and its default one does not fit PTv3. It pins
+every dynamic dimension to 1 and fills every input with random normal values,
+which for these graphs is not merely unrepresentative but unbuildable: the
+encoder's windowed attention gathers along a serialization axis, so a one-voxel
+network fails with `cannot do non-empty gather from an empty axis`, every
+candidate scores `inf`, and the search has nothing to rank. `autotune_frames.py`
+therefore replays one preprocessed frame instead, pinning its voxel counts as
+the optimization profile and staging its real serialization codes and pooling
+indices as the benchmark inputs. `--autotune-frame` selects that frame; the
+default is the calibration batch of median size, since autotune measures a
+single static shape and a typical frame represents the deployed workload better
+than the smallest or largest one.
+
+Two properties of the search are worth knowing before trusting its output.
+TensorRT builds the candidates strongly typed, so the reference it improves
+against is the graph's own precision — FP32 for these exports — rather than the
+FP16 Autoware deploys, and INT8 clears FP32 more easily than it clears FP16.
+And the tuned placement is chosen at one frame's shapes, while the deployed
+engine serves a range of voxel counts. Benchmark the result against the FP16
+baseline before shipping it.
+
 ## 3. Deploy
 
 Autoware builds the TensorRT engines from the ONNX files on first launch. Point
