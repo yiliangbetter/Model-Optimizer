@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import re
 import statistics
 import time
 from pathlib import Path
@@ -97,6 +98,110 @@ def _release_cached_memory(cp: Any) -> None:
     cp.get_default_pinned_memory_pool().free_all_blocks()
 
 
+_STAGE_PATTERNS = (
+    ("embedding", re.compile(r"embedding")),
+    ("enc0", re.compile(r"enc[./]enc0")),
+    ("enc1", re.compile(r"enc[./]enc1")),
+    ("enc2", re.compile(r"enc[./]enc2")),
+    ("enc3", re.compile(r"enc[./]enc3")),
+    ("enc4", re.compile(r"enc[./]enc4")),
+)
+
+
+_ONNX_NODE_RE = re.compile(r"\[ONNX Layer: ([^\]]+)\]")
+_TRAILING_INDEX_RE = re.compile(r"_\d+$")
+
+
+def _onnx_nodes(metadata: str) -> list[str]:
+    """Return the ONNX node names TensorRT fused into one engine layer.
+
+    ``ProfilingVerbosity.DETAILED`` records them in the layer's ``Metadata``
+    field as ``[ONNX Layer: /path/to/node]`` runs.  Myelin rewrites layer
+    *names* into opaque ``__myl_*`` mangles, so this metadata is the only
+    reliable link from engine time back to the original graph.
+    """
+    return _ONNX_NODE_RE.findall(metadata or "")
+
+
+def _layer_stage(text: str) -> str:
+    """Attribute one engine layer to the PTv3 stage its ONNX nodes came from.
+
+    A fused layer can mention several stages, so attribute it to the stage
+    mentioned most often and fall back to ``unattributed`` when nothing in the
+    text carries a stage marker at all.
+    """
+    counts = {stage: len(pattern.findall(text)) for stage, pattern in _STAGE_PATTERNS}
+    best = max(counts, key=lambda stage: counts[stage])
+    return best if counts[best] else "unattributed"
+
+
+def _submodule(nodes: list[str]) -> str:
+    """Return the dominant PTv3 submodule for a layer's ONNX nodes.
+
+    PTv3 node paths are ``/enc/<stage>/<block>/<submodule>/<op>``, so the
+    submodule sits at index 3.  Shorter paths belong to the stem/embedding or
+    to top-level serialization ops, which have no submodule of their own.
+    """
+    counts: dict[str, int] = {}
+    for node in nodes:
+        parts = [part for part in node.split("/") if part]
+        name = parts[3] if len(parts) >= 5 else (parts[0] if parts else "unknown")
+        counts[name] = counts.get(name, 0) + 1
+    if not counts:
+        return "unattributed"
+    return max(counts, key=lambda name: counts[name])
+
+
+def _op_type(node: str) -> str:
+    """Return the ONNX op kind for a node path, dropping its instance index."""
+    return _TRAILING_INDEX_RE.sub("", node.rsplit("/", 1)[-1])
+
+
+def _inspect_layers(runner: Any) -> dict[str, dict[str, Any]]:
+    """Return per-layer build metadata keyed by engine layer name.
+
+    Requires an execution context whose input shapes are already bound: the
+    Myelin runner cannot report layer information for an unspecified profile
+    and raises instead.  Callers therefore inspect only after a warm-up run.
+    """
+    inspector = runner.engine.create_engine_inspector()
+    inspector.execution_context = runner.context
+    information = json.loads(
+        inspector.get_engine_information(runner.trt.LayerInformationFormat.JSON)
+    )
+    layers = information["Layers"] if isinstance(information, dict) else information
+    result = {}
+    for layer in layers:
+        outputs = layer.get("Outputs") or []
+        result[layer["Name"]] = {
+            "layer_type": layer.get("LayerType", "unknown"),
+            "onnx_nodes": _onnx_nodes(layer.get("Metadata", "")),
+            "output_precision": (outputs[0].get("Format/Datatype") if outputs else None),
+            "tactic": layer.get("TacticName"),
+        }
+    return result
+
+
+def _make_layer_profiler(trt: Any) -> Any:
+    """Return an ``IProfiler`` that accumulates per-layer GPU time.
+
+    TensorRT only exposes ``IProfiler`` as a base class on the imported module,
+    so the subclass has to be created after the lazy ``tensorrt`` import.
+    """
+
+    class _LayerProfiler(trt.IProfiler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.total_ms: dict[str, float] = {}
+            self.calls: dict[str, int] = {}
+
+        def report_layer_time(self, layer_name: str, ms: float) -> None:
+            self.total_ms[layer_name] = self.total_ms.get(layer_name, 0.0) + ms
+            self.calls[layer_name] = self.calls.get(layer_name, 0) + 1
+
+    return _LayerProfiler()
+
+
 def _load_plugins(plugins: list[Path], trt: Any) -> None:
     """Load custom TensorRT plugins before parsing or deserializing engines."""
     for plugin in plugins:
@@ -127,6 +232,10 @@ def _build_engine(
 
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_gib * (1 << 30))
+    # DETAILED keeps the constituent ONNX node names on every engine layer, which
+    # is what lets --profile-iterations attribute layer time back to a PTv3 stage.
+    # It only enlarges engine metadata; it does not change tactic selection.
+    config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     # The INT8 export keeps numerically sensitive layers in FP16.  Enable
     # mixed precision explicitly; TensorRT will still honor INT8 layer
     # annotations from the quantized ONNX graph.
@@ -210,6 +319,149 @@ class _EngineRunner:
         return float(cp.cuda.get_elapsed_time(start, end)), {
             name: cp.asnumpy(value) for name, value in outputs.items()
         }
+
+
+def _profile_engine(
+    engine_path: Path,
+    batches: list[dict[str, np.ndarray]],
+    warmup: int,
+    iterations: int,
+    plugins: list[Path],
+) -> dict[str, Any]:
+    """Collect per-layer GPU time in a pass separate from the timed run.
+
+    Attaching an ``IProfiler`` makes TensorRT synchronize around every layer, so
+    the per-layer total overstates the unprofiled end-to-end latency.  Use these
+    numbers for attribution only, never as the reported latency.
+    """
+    runner = _EngineRunner(engine_path, batches, plugins)
+    for index in range(warmup):
+        runner.run(batches[index % len(batches)])
+    # Inspect only after a run has bound input shapes, so Myelin can report.
+    build_info = _inspect_layers(runner)
+    profiler = _make_layer_profiler(runner.trt)
+    runner.context.profiler = profiler
+    for index in range(iterations):
+        runner.run(batches[index % len(batches)])
+    runner.context.profiler = None
+
+    layers = []
+    for name in profiler.total_ms:
+        info = build_info.get(name, {})
+        nodes = info.get("onnx_nodes", [])
+        mean_ms = profiler.total_ms[name] / profiler.calls[name]
+        layers.append(
+            {
+                "layer": name,
+                # Node metadata names the real graph position; the layer name is
+                # only a fallback for reformat and constant layers that carry none.
+                "stage": _layer_stage(" ".join(nodes) if nodes else name),
+                "submodule": _submodule(nodes),
+                "layer_type": info.get("layer_type", "unknown"),
+                "output_precision": info.get("output_precision"),
+                "onnx_nodes": nodes,
+                "onnx_op_types": sorted({_op_type(node) for node in nodes}),
+                "fused_node_count": len(nodes),
+                "mean_ms": mean_ms,
+                "total_ms": profiler.total_ms[name],
+                "calls": profiler.calls[name],
+            }
+        )
+
+    def _group(key: str) -> dict[str, dict[str, float]]:
+        buckets: dict[str, dict[str, float]] = {}
+        for layer in layers:
+            bucket = buckets.setdefault(str(layer[key]), {"mean_ms": 0.0, "layers": 0})
+            bucket["mean_ms"] += layer["mean_ms"]
+            bucket["layers"] += 1
+        return dict(sorted(buckets.items(), key=lambda item: -item[1]["mean_ms"]))
+
+    # Op-level attribution is necessarily an estimate: TensorRT fuses many ONNX
+    # nodes into one kernel and times only the kernel, so a fused layer's time is
+    # split evenly across its nodes rather than measured per node.
+    ops: dict[str, dict[str, float]] = {}
+    for layer in layers:
+        if not layer["onnx_nodes"]:
+            continue
+        share = layer["mean_ms"] / len(layer["onnx_nodes"])
+        for node in layer["onnx_nodes"]:
+            bucket = ops.setdefault(_op_type(node), {"shared_ms": 0.0, "nodes": 0})
+            bucket["shared_ms"] += share
+            bucket["nodes"] += 1
+    unfused_ms = sum(layer["mean_ms"] for layer in layers if not layer["onnx_nodes"])
+
+    return {
+        "profile_iterations": iterations,
+        "layer_count": len(layers),
+        "sum_mean_ms": sum(layer["mean_ms"] for layer in layers),
+        "by_stage": _group("stage"),
+        "by_submodule": _group("submodule"),
+        "by_layer_type": _group("layer_type"),
+        "by_output_precision": _group("output_precision"),
+        "by_onnx_op_shared": dict(sorted(ops.items(), key=lambda item: -item[1]["shared_ms"])),
+        "op_attribution_unmapped_ms": unfused_ms,
+        "layers": sorted(layers, key=lambda layer: layer["mean_ms"], reverse=True),
+        "measurement_note": (
+            "Per-layer times come from a separate profiled pass; IProfiler "
+            "synchronization inflates them relative to the timed run."
+        ),
+        "op_attribution_note": (
+            "by_onnx_op_shared splits each fused layer's measured time evenly "
+            "across the ONNX nodes it fused. It is an attribution estimate, not "
+            "a per-op measurement; op_attribution_unmapped_ms is the time in "
+            "layers carrying no ONNX metadata (reformats, constants, shape ops)."
+        ),
+    }
+
+
+_GROUP_KEYS = ("by_stage", "by_submodule", "by_layer_type", "by_output_precision")
+
+
+def _diff_profiles(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    """Contrast two layer profiles group by group.
+
+    Individual engine layers are not matched across variants: Myelin renumbers
+    its mangled layer names between builds and quantization changes fusion
+    boundaries, so only the aggregates are comparable.
+    """
+    diff: dict[str, Any] = {}
+    for key in _GROUP_KEYS:
+        left, right = baseline[key], candidate[key]
+        rows = {}
+        for name in sorted(set(left) | set(right)):
+            before = left.get(name, {}).get("mean_ms", 0.0)
+            after = right.get(name, {}).get("mean_ms", 0.0)
+            rows[name] = {
+                "baseline_ms": before,
+                "candidate_ms": after,
+                "delta_ms": after - before,
+                "ratio": (after / before) if before else None,
+                "baseline_layers": left.get(name, {}).get("layers", 0),
+                "candidate_layers": right.get(name, {}).get("layers", 0),
+            }
+        diff[key] = dict(sorted(rows.items(), key=lambda item: -item[1]["delta_ms"]))
+
+    ops = {}
+    left_ops, right_ops = baseline["by_onnx_op_shared"], candidate["by_onnx_op_shared"]
+    for name in sorted(set(left_ops) | set(right_ops)):
+        before = left_ops.get(name, {}).get("shared_ms", 0.0)
+        after = right_ops.get(name, {}).get("shared_ms", 0.0)
+        ops[name] = {
+            "baseline_shared_ms": before,
+            "candidate_shared_ms": after,
+            "delta_ms": after - before,
+            "baseline_nodes": left_ops.get(name, {}).get("nodes", 0),
+            "candidate_nodes": right_ops.get(name, {}).get("nodes", 0),
+        }
+    diff["by_onnx_op_shared"] = dict(sorted(ops.items(), key=lambda item: -item[1]["delta_ms"]))
+    diff["totals"] = {
+        "baseline_sum_mean_ms": baseline["sum_mean_ms"],
+        "candidate_sum_mean_ms": candidate["sum_mean_ms"],
+        "delta_ms": candidate["sum_mean_ms"] - baseline["sum_mean_ms"],
+        "baseline_layer_count": baseline["layer_count"],
+        "candidate_layer_count": candidate["layer_count"],
+    }
+    return diff
 
 
 def _benchmark_engine(
@@ -313,6 +565,12 @@ def main() -> None:
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--workspace-gib", type=int, default=4)
     parser.add_argument("--reuse-engines", action="store_true")
+    parser.add_argument(
+        "--profile-iterations",
+        type=int,
+        default=0,
+        help="Per-layer profiling iterations in a separate pass (0 disables profiling)",
+    )
     args = parser.parse_args()
     if args.warmup < 0 or args.iterations < 1:
         parser.error("--warmup must be >= 0 and --iterations must be >= 1")
@@ -355,6 +613,21 @@ def main() -> None:
             "speedup": baseline_timing["gpu_ms"]["mean"] / candidate_timing["gpu_ms"]["mean"],
             "output_comparison": _compare_outputs(baseline_outputs, candidate_outputs),
         }
+        if args.profile_iterations:
+            profiles = {
+                variant: _profile_engine(
+                    engines[variant],
+                    batches,
+                    args.warmup,
+                    args.profile_iterations,
+                    args.trt_plugins,
+                )
+                for variant in ("baseline", "candidate")
+            }
+            report["models"][model]["layer_profile"] = profiles
+            report["models"][model]["layer_profile_diff"] = _diff_profiles(
+                profiles["baseline"], profiles["candidate"]
+            )
     report["created_unix"] = time.time()
     (args.output_dir / "benchmark.json").write_text(
         json.dumps(report, indent=2, default=str) + "\n"
