@@ -318,6 +318,40 @@ def _preprocess_onnx(
     )
 
 
+def _drop_uncalibratable_nodes(
+    onnx_model: onnx.ModelProto, nodes_to_quantize: list[str]
+) -> list[str]:
+    """Drop selected nodes whose inputs static quantization cannot calibrate.
+
+    Static quantization needs an activation range for every tensor it wraps, and
+    range collection appends ReduceMin/ReduceMax to each one, which TensorRT
+    rejects on a rank-0 input. Autotune ranks placements by measured latency
+    alone, so it can select an op fed by a scalar constant; such a node has to be
+    left out here rather than reach the calibrator without a range.
+    """
+    scalars = {
+        value_info.name
+        for value_info in onnx_model.graph.value_info
+        if value_info.type.tensor_type.HasField("shape")
+        and not value_info.type.tensor_type.shape.dim
+    }
+    if not scalars:
+        return nodes_to_quantize
+
+    selected = set(nodes_to_quantize)
+    uncalibratable = {
+        node.name
+        for node in onnx_model.graph.node
+        if node.name in selected and not scalars.isdisjoint(node.input)
+    }
+    if uncalibratable:
+        logger.info(
+            f"Autotune selected {len(uncalibratable)} nodes fed by scalar constants that "
+            "cannot be calibrated; excluding them from quantization"
+        )
+    return [name for name in nodes_to_quantize if name not in uncalibratable]
+
+
 def _find_nodes_to_quantize_autotune(
     onnx_model: onnx.ModelProto,
     quantize_mode: str,
@@ -848,7 +882,9 @@ def quantize(
                 op_types_needing_output_quant,
             ) = autotune_context.ort_config
             op_types_to_quantize = op_types_to_quantize or op_types_to_quantize_autotune
-            nodes_to_quantize = nodes_to_quantize or nodes_to_quantize_autotune
+            nodes_to_quantize = nodes_to_quantize or _drop_uncalibratable_nodes(
+                onnx_model, nodes_to_quantize_autotune
+            )
             kwargs["no_quantize_inputs"] = no_quantize_inputs
             kwargs["op_types_needing_output_quant"] = op_types_needing_output_quant
 

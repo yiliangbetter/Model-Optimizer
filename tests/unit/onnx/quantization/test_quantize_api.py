@@ -32,6 +32,7 @@ import modelopt.onnx.quantization as moq
 import modelopt.onnx.trt_utils as trt_utils
 from modelopt.onnx.quantization.autotune import Config, QDQAutotuner
 from modelopt.onnx.quantization.autotune.insertion_points import get_autotuner_quantizable_ops
+from modelopt.onnx.quantization.quantize import _drop_uncalibratable_nodes
 from modelopt.onnx.utils import get_opset_version
 
 # Mapping of quantization mode to minimum required opset
@@ -397,3 +398,44 @@ def test_quantize_opset_handling(
     assert output_opset == expected_opset, (
         f"[{scenario_name}] Expected opset {expected_opset} for {quant_mode}, got {output_opset}"
     )
+
+
+def _graph_with_scalar_fed_add() -> onnx.ModelProto:
+    """Two Adds: one fed by a rank-0 constant, one fed only by ranked tensors."""
+    scalar = onnx.helper.make_node(
+        "Constant",
+        [],
+        ["scalar_out"],
+        name="scalar",
+        value=onnx.helper.make_tensor("v", onnx.TensorProto.FLOAT, [], [0.5]),
+    )
+    scalar_add = onnx.helper.make_node(
+        "Add", ["x", "scalar_out"], ["scalar_add_out"], name="scaled"
+    )
+    ranked_add = onnx.helper.make_node("Add", ["scalar_add_out", "x"], ["y"], name="ranked")
+    graph = onnx.helper.make_graph(
+        [scalar, scalar_add, ranked_add],
+        "scalar_fed",
+        [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [2, 3])],
+        [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [2, 3])],
+        value_info=[
+            onnx.helper.make_tensor_value_info("scalar_out", onnx.TensorProto.FLOAT, []),
+            onnx.helper.make_tensor_value_info("scalar_add_out", onnx.TensorProto.FLOAT, [2, 3]),
+        ],
+    )
+    return onnx.helper.make_model(graph)
+
+
+def test_drop_uncalibratable_nodes_excludes_scalar_fed_selections():
+    """Autotune can pick ops fed by rank-0 constants; static calibration cannot range those."""
+    kept = _drop_uncalibratable_nodes(_graph_with_scalar_fed_add(), ["scaled", "ranked"])
+
+    assert kept == ["ranked"]
+
+
+def test_drop_uncalibratable_nodes_keeps_selection_without_scalars():
+    """A graph with no rank-0 value_info must pass its selection through untouched."""
+    model = _graph_with_scalar_fed_add()
+    del model.graph.value_info[0]  # drop the rank-0 entry
+
+    assert _drop_uncalibratable_nodes(model, ["scaled", "ranked"]) == ["scaled", "ranked"]
