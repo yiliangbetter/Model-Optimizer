@@ -433,6 +433,13 @@ def test_drop_uncalibratable_nodes_excludes_scalar_fed_selections():
     assert kept == ["ranked"]
 
 
+def test_drop_uncalibratable_nodes_expands_patterns():
+    """nodes_to_quantize takes regex patterns, so matching must happen after expansion."""
+    kept = _drop_uncalibratable_nodes(_graph_with_scalar_fed_add(), ["scale", "rank"])
+
+    assert kept == ["ranked"]
+
+
 def test_drop_uncalibratable_nodes_keeps_selection_without_scalars():
     """A graph with no rank-0 value_info must pass its selection through untouched."""
     model = _graph_with_scalar_fed_add()

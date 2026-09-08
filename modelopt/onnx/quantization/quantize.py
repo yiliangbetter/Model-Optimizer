@@ -58,6 +58,7 @@ from modelopt.onnx.quantization.calib_utils import (
 from modelopt.onnx.quantization.fp8 import quantize as quantize_fp8
 from modelopt.onnx.quantization.graph_utils import (
     cast_custom_ops,
+    expand_node_names_from_patterns,
     find_nodes_from_mha_to_exclude,
     get_input_shapes,
     print_stat,
@@ -326,9 +327,14 @@ def _drop_uncalibratable_nodes(
     Static quantization needs an activation range for every tensor it wraps, and
     range collection appends ReduceMin/ReduceMax to each one, which TensorRT
     rejects on a rank-0 input. Autotune ranks placements by measured latency
-    alone, so it can select an op fed by a scalar constant; such a node has to be
-    left out here rather than reach the calibrator without a range.
+    alone, and a caller can name nodes directly, so either may select an op fed
+    by a scalar constant; such a node has to be left out here rather than reach
+    the calibrator without a range.
+
+    Args:
+        nodes_to_quantize: Node names or regex patterns; returned expanded.
     """
+    selected = expand_node_names_from_patterns(onnx_model.graph, nodes_to_quantize)
     scalars = {
         value_info.name
         for value_info in onnx_model.graph.value_info
@@ -336,20 +342,20 @@ def _drop_uncalibratable_nodes(
         and not value_info.type.tensor_type.shape.dim
     }
     if not scalars:
-        return nodes_to_quantize
+        return selected
 
-    selected = set(nodes_to_quantize)
+    selected_names = set(selected)
     uncalibratable = {
         node.name
         for node in onnx_model.graph.node
-        if node.name in selected and not scalars.isdisjoint(node.input)
+        if node.name in selected_names and not scalars.isdisjoint(node.input)
     }
     if uncalibratable:
         logger.info(
-            f"Autotune selected {len(uncalibratable)} nodes fed by scalar constants that "
-            "cannot be calibrated; excluding them from quantization"
+            f"Excluding {len(uncalibratable)} selected nodes fed by scalar constants that "
+            "static calibration cannot range"
         )
-    return [name for name in nodes_to_quantize if name not in uncalibratable]
+    return [name for name in selected if name not in uncalibratable]
 
 
 def _find_nodes_to_quantize_autotune(
@@ -882,11 +888,12 @@ def quantize(
                 op_types_needing_output_quant,
             ) = autotune_context.ort_config
             op_types_to_quantize = op_types_to_quantize or op_types_to_quantize_autotune
-            nodes_to_quantize = nodes_to_quantize or _drop_uncalibratable_nodes(
-                onnx_model, nodes_to_quantize_autotune
-            )
+            nodes_to_quantize = nodes_to_quantize or nodes_to_quantize_autotune
             kwargs["no_quantize_inputs"] = no_quantize_inputs
             kwargs["op_types_needing_output_quant"] = op_types_needing_output_quant
+
+        if nodes_to_quantize:
+            nodes_to_quantize = _drop_uncalibratable_nodes(onnx_model, nodes_to_quantize)
 
         kwargs["target_dla"] = target_dla
         quantize_func = quantize_int8 if quantize_mode == "int8" else quantize_fp8
