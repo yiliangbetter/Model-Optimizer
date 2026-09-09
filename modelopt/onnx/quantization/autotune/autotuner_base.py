@@ -54,6 +54,23 @@ from modelopt.onnx.quantization.autotune.insertion_points import (
 from modelopt.onnx.quantization.autotune.region_pattern import RegionPattern
 from modelopt.onnx.quantization.graph_utils import get_tensor_consumer_node_indices
 
+
+def _with_inferred_types(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Return the model with tensor types and shapes inferred where ONNX can.
+
+    Insertion-point filtering reads tensor dtypes off the graphsurgeon graph, and
+    a model whose value_info was dropped or never populated leaves every dtype
+    None, so int index tensors pass the float-only gate and TensorRT rejects the
+    resulting scheme at build time. Inference is best effort: custom ops or
+    oversized models leave the model as given.
+    """
+    try:
+        return onnx.shape_inference.infer_shapes(model, strict_mode=False, data_prop=True)
+    except Exception as exc:
+        logger.debug(f"Shape inference skipped: {exc}")
+        return model
+
+
 _MUTATION_SPECS = [
     ("node_inputs", "node input points", lambda p: (p.node_index, p.input_index)),
     (
@@ -107,6 +124,7 @@ class QDQAutotunerBase:
             self.onnx_model = gs.export_onnx(model)
         else:
             raise TypeError(f"Expected onnx.ModelProto or gs.Graph, got {type(model)}")
+        self.onnx_model = _with_inferred_types(self.onnx_model)
 
         self.graph = self._copy_graph()
         self.graph.tensor_users_map = get_tensor_consumer_node_indices(self.graph)

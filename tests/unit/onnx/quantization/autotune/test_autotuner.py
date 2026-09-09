@@ -23,6 +23,7 @@ Note: Full integration tests with TensorRT benchmarking should be in separate in
 import os
 import tempfile
 
+import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
 import pytest
@@ -67,6 +68,29 @@ def _create_test_config():
         pattern_cache_minimum_distance=4,
         pattern_cache_max_entries_per_pattern=32,
     )
+
+
+def _untyped_int_path_model() -> onnx.ModelProto:
+    """Float input feeding a Shape->Add int64 path, with no value_info at all."""
+    x = onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [2, 3])
+    y = onnx.helper.make_tensor_value_info("y", onnx.TensorProto.INT64, [2])
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node("Shape", ["x"], ["s"], name="shape"),
+            onnx.helper.make_node("Add", ["s", "s"], ["y"], name="add_int"),
+        ],
+        "untyped",
+        [x],
+        [y],
+    )
+    return onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 17)])
+
+
+def test_autotuner_infers_tensor_types_on_import():
+    """Dtypes must exist on the internal graph or the int/bool insertion filter is inert."""
+    autotuner = QDQAutotuner(_untyped_int_path_model())
+
+    assert autotuner.graph.tensors()["s"].dtype == np.int64
 
 
 class TestQDQAutotuner:
