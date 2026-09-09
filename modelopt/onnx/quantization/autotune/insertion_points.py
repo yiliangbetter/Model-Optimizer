@@ -344,6 +344,22 @@ def skip_invalid_insertion_points(
         assert isinstance(region_or_node, gs.Node)
         nodes = [region_or_node]
 
+    # Gate on dtype wherever the tensor appears. A region output is produced
+    # inside the region rather than consumed by it, so the input scan below
+    # never reaches it and int/bool index tensors would be offered for Q/DQ.
+    tensor = next(
+        (
+            t
+            for node in nodes
+            for t in (*node.inputs, *node.outputs)
+            if getattr(t, "name", None) == tensor_name
+        ),
+        None,
+    )
+    dtype = getattr(tensor, "dtype", None)
+    if dtype is not None and dtype not in [np.float32, np.float16, np.float64]:
+        return True
+
     for node in nodes:
         for input_idx, inp in enumerate(node.inputs):
             if hasattr(inp, "name") and inp.name == tensor_name:
@@ -388,15 +404,7 @@ def skip_invalid_insertion_points(
                     return True
                 if node.op in ["Conv", "Gemm"] and input_idx >= 2:
                     return True
-                # Filter 4: Skip non-floating-point tensors (int/bool indices, masks, etc.)
-                if hasattr(inp, "dtype") and inp.dtype not in [
-                    None,
-                    np.float32,
-                    np.float16,
-                    np.float64,
-                ]:
-                    return True
-                # Filter 5: Skip small tensors (scalars, small vectors)
+                # Filter 4: Skip small tensors (scalars, small vectors)
                 if hasattr(inp, "shape") and inp.shape is not None:
                     if all(isinstance(s, int) for s in inp.shape):
                         if np.prod(inp.shape) < 8:

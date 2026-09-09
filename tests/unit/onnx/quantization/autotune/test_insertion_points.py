@@ -434,6 +434,21 @@ class TestSkipInvalidInsertionPoints:
         node = _create_mock_node("Add", [tensor], [])
         assert skip_invalid_insertion_points(graph, "test", node) is should_skip
 
+    @pytest.mark.parametrize(
+        ("dtype", "should_skip"),
+        [
+            (np.int64, True),  # serialization codes, pooling indices
+            (np.int32, True),  # grid coordinates
+            (np.float16, False),
+        ],
+    )
+    def test_skip_by_dtype_on_node_output(self, dtype, should_skip):
+        """Region outputs are produced, not consumed, and must still be gated by dtype."""
+        graph, _ = _create_simple_graph()
+        tensor = _create_mock_tensor("out", dtype, [1, 64, 32, 32])
+        node = _create_mock_node("Add", [], [tensor])
+        assert skip_invalid_insertion_points(graph, "out", node) is should_skip
+
     def test_skip_conv_weight_input(self):
         """Conv weight inputs (index >= 1) are skipped."""
         graph, _ = _create_simple_graph()
