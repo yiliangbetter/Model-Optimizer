@@ -387,6 +387,16 @@ class TestInferenceSession:
             assert provider_tuple[0] == "CPUExecutionProvider"
             assert isinstance(provider_tuple[1], dict)
             assert provider_tuple[1]["arena_extend_strategy"] == "kSameAsRequested"
+            # TensorRT EP goes first, with the plugin path and a single CUDA stream: auxiliary
+            # streams let two fused reduction kernels of the augmented graph deadlock the GPU
+            assert providers[0] == (
+                "TensorrtExecutionProvider",
+                {
+                    "trt_extra_plugin_lib_paths": "/path/to/plugin",
+                    "trt_max_workspace_size": 80 * (1024**3),
+                    "trt_auxiliary_streams": 0,
+                },
+            )
 
 
 class TestQuantizerFunctions:

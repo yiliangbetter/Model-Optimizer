@@ -356,6 +356,13 @@ def _create_inference_session_with_ep_config(calibrator, **kwargs):
 
         # Set GPU memory usage limit
         trt_ep_options["trt_max_workspace_size"] = 80 * (1024**3)  # 80GB
+        # Run the engine on a single CUDA stream. TensorRT otherwise spreads independent
+        # layers over auxiliary streams, and the augmented graph is nothing but independent
+        # ReduceMin/ReduceMax leaves. Two of its fused Myelin reduction kernels launched
+        # concurrently each need every SM for their grid-wide sync, so they split the GPU
+        # between them and wait on each other forever: calibration stalled right after
+        # "Starting static quantization" with the GPU at 100% (RTX 6000 Ada, TensorRT 10.16).
+        trt_ep_options["trt_auxiliary_streams"] = 0
         logger.debug(f"TRT EP options: {trt_ep_options}")
 
         if "TensorrtExecutionProvider" in providers:
