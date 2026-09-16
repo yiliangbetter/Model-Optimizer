@@ -24,9 +24,12 @@ import re
 import statistics
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = ["main"]
 
@@ -344,7 +347,23 @@ def _profile_engine(
     for index in range(iterations):
         runner.run(batches[index % len(batches)])
     runner.context.profiler = None
+    return summarize_layer_profile(profiler, build_info, iterations)
 
+
+def summarize_layer_profile(
+    profiler: Any,
+    build_info: dict[str, dict[str, Any]],
+    iterations: int,
+    stage_fn: Callable[[str], str] = _layer_stage,
+    submodule_fn: Callable[[list[str]], str] = _submodule,
+) -> dict[str, Any]:
+    """Group one profiled pass by stage, submodule, layer type and ONNX op.
+
+    Split out from :func:`_profile_engine` so that ``pipeline.py`` can summarize
+    the two chained engines it profiles with its own runner.  The task heads do
+    not share the encoder's ``/enc/<stage>/<block>/<submodule>`` node naming, so
+    both attribution functions are injectable rather than fixed.
+    """
     layers = []
     for name in profiler.total_ms:
         info = build_info.get(name, {})
@@ -355,8 +374,8 @@ def _profile_engine(
                 "layer": name,
                 # Node metadata names the real graph position; the layer name is
                 # only a fallback for reformat and constant layers that carry none.
-                "stage": _layer_stage(" ".join(nodes) if nodes else name),
-                "submodule": _submodule(nodes),
+                "stage": stage_fn(" ".join(nodes) if nodes else name),
+                "submodule": submodule_fn(nodes),
                 "layer_type": info.get("layer_type", "unknown"),
                 "output_precision": info.get("output_precision"),
                 "onnx_nodes": nodes,
@@ -559,6 +578,15 @@ def main() -> None:
     )
     parser.add_argument("--models", nargs="+", choices=MODEL_FILES, default=["encoder"])
     parser.add_argument("--trt-plugins", nargs="+", type=Path, default=[])
+    parser.add_argument(
+        "--candidate-suffix",
+        default="int8",
+        help=(
+            "Suffix of the candidate graphs under --quantized-dir, as in "
+            "ptv3_encoder.<suffix>.onnx (default: int8; e.g. fp8 for quantize.py "
+            "--quantize-mode fp8 output, or any other variant of the same graph)"
+        ),
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--max-frames", type=int)
     parser.add_argument("--warmup", type=int, default=10)
@@ -582,6 +610,8 @@ def main() -> None:
     }
     for model in args.models:
         baseline_name, candidate_name = MODEL_FILES[model]
+        if args.candidate_suffix != "int8":
+            candidate_name = candidate_name.replace(".int8.", f".{args.candidate_suffix}.")
         batches = _load_batches(args.calibration_dir / model, args.max_frames)
         paths = {
             "baseline": args.baseline_dir / baseline_name,
