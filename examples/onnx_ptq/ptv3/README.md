@@ -101,6 +101,42 @@ quantize only the graph that needs no plugins, and `--quantize-mode fp8` for FP8
 (requires an FP8-capable GPU at deployment). `--high-precision-dtype` defaults to
 `fp16`, matching the FP16 precision Autoware runs PTv3 at.
 
+### Leave attention in FP16
+
+`--disable-mha-qdq` keeps the two batched matmuls of each attention block out of
+INT8. Softmax cannot execute in INT8, so quantizing them makes TensorRT
+dequantize before it and requantize after, inside the same fused MHA kernel.
+At PTv3's small per-window attention sizes that conversion traffic costs more
+than the INT8 matmuls save: the ten fused kernels run 2.4× slower and drag the
+whole encoder 14.7% below FP16. With the flag they return to parity and the
+encoder comes out 1.8% ahead of FP16, at no measurable accuracy cost. Numbers
+and method are in [`report.md`](report.md) section 6.
+
+The same effect appears in the **segmentation head**, whose decoder has two
+attention blocks: without the flag their fused kernels regress 2.60× and the
+`encoder+seg3d` pipeline runs 15.9% slower than FP16; with it they sit at parity
+and the pipeline comes out 4.6% ahead. The flag is a **no-op on the detection
+head** — Model Optimizer finds no QK_AV partition in its TransFusion decoder, so
+the output is byte-identical either way. Pass it for every graph regardless;
+it costs nothing where it does not apply.
+
+Recommended, for all three graphs:
+
+```bash
+python quantize.py \
+  --calibration-dir data/ptv3_calibration \
+  --models all \
+  --trt-plugins $HOME/autoware_data/plugins/libautoware_tensorrt_plugins.so \
+  --disable-mha-qdq \
+  --output-dir data/ptv3_quantized_no_mha
+```
+
+Calibrating the heads needs cuDNN on `LD_LIBRARY_PATH` as well as the four
+libraries listed above. Without it ONNX Runtime falls back to the CPU provider,
+which cannot execute the `trt.plugins` domain that the detection head's
+`ScatterElements` is mapped into, and calibration fails with
+`ScatterElements(-1) is not a registered function/op`.
+
 The source models are copied to a temporary directory before quantization:
 Model Optimizer runs shape inference through `onnx.shape_inference.infer_shapes_path`,
 which rewrites the model it is handed in place, and the deployed artifacts under
@@ -144,13 +180,54 @@ default is the calibration batch of median size, since autotune measures a
 single static shape and a typical frame represents the deployed workload better
 than the smallest or largest one.
 
-Two properties of the search are worth knowing before trusting its output.
-TensorRT builds the candidates strongly typed, so the reference it improves
-against is the graph's own precision — FP32 for these exports — rather than the
-FP16 Autoware deploys, and INT8 clears FP32 more easily than it clears FP16.
-And the tuned placement is chosen at one frame's shapes, while the deployed
-engine serves a range of voxel counts. Benchmark the result against the FP16
-baseline before shipping it.
+Autotune measures candidates in the precision the model deploys at. Every
+candidate is converted to `--high-precision-dtype` — FP16 here, plugins
+included — before TensorRT builds it, so the reference a placement has to beat
+is the FP16 graph Autoware runs rather than the FP32 export, which INT8 clears
+far more easily. After calibration Model Optimizer times the finished artifact
+once more against a no-Q/DQ FP16 copy and keeps the Q/DQ only if the speedup
+reaches 1.02×; otherwise `--output-dir` receives the FP16 model with no Q/DQ
+at all and the log reports `no_qdq`. The guard is whole-graph, so it says
+whether the placement pays but not which region spent the budget, and its
+threshold is not adjustable from this script. Two costs follow: each candidate
+pays an FP16 conversion before its engine build, so a run takes longer than the
+build count alone suggests, and resuming from an `--autotune-output-dir`
+written by an older Model Optimizer re-profiles every cached measurement.
+
+Left to itself the search fits noise. It ranks Q/DQ placements inside every
+region, including the ones made only of `Add`, `LayerNormalization`, GELU
+arithmetic and sparse-convolution plugins, where INT8 has nothing to
+accelerate and a placement can only win by measurement scatter. On the encoder
+the unfiltered `default` search selected 151 activation Q/DQ pairs, of which
+31 fed a `Gemm`, 35 an `Add`, 30 a `LayerNormalization` and 5 a plugin input,
+and the calibrated result ran 3.6% *slower* than FP16 ([`report.md`](report.md)
+section 8, item 7). `--autotune-node-filter` confines the search to regions
+holding a node whose name matches a wildcard pattern:
+
+```bash
+python quantize.py ... --autotune default \
+  --autotune-node-filter '*/Gemm*' '*/MatMul*' \
+  --disable-mha-qdq
+```
+
+The heads of PTv3's blocks are named after their modules — `/enc/enc2/block1/attn/qkv/Gemm`,
+`/enc/enc2/block1/mlp/fc1/Gemm` — so `*/Gemm*` and `*/MatMul*` keep exactly the
+regions that contain a matmul. Pass `--disable-mha-qdq` alongside it; the
+filter admits the attention regions, and that flag is what keeps the
+softmax-adjacent matmuls in FP16 at calibration time.
+
+Do not expect the search to beat the default placement where that placement
+already wins. On the detection head, whose plain `--disable-mha-qdq` INT8 runs
+1.28× FP16, a `quick` search composed a placement the guard measured at 1.012×
+and discarded. It had quantized 1 of the 34 matmul inputs the default placement
+quantizes: each region is scored alone against a graph holding no other Q/DQ,
+and an INT8 matmul only pays once its neighbours are INT8 too. Treat autotune
+on this model as a check on a placement, not a way to discover one
+([`report.md`](report.md) section 8, item 7).
+
+The tuned placement is still chosen at one frame's shapes, while the deployed
+engine serves a range of voxel counts. Benchmark the result across the
+calibration frames with `benchmark.py` before shipping it.
 
 ## 3. Deploy
 
@@ -167,10 +244,43 @@ architectures, so build them on the target.
 
 ## Accuracy
 
-Quantization here is calibration-only; no accuracy evaluation is included. PTv3
-detection and segmentation quality should be validated on a T4dataset split
-before the quantized models replace the FP16 ones, and per-node exclusions added
-if a specific stage proves sensitive.
+`pipeline.py --accuracy-sweep` measures how far the quantized pipeline drifts
+from the FP16 one end to end. Drift is not a verdict: agreement stays high when
+both models are wrong in the same way, which is how the intensity-normalization
+defect ([`validation_plan.md`](validation_plan.md) section 10) went unnoticed.
+`evaluate_labeled.py` scores each pipeline against ground truth instead, with
+Autoware-ML's own decode, NMS, ground-truth filters and metric suites, in three
+restartable steps:
+
+```bash
+AML=$HOME/Desktop/Engineering/Repos/autoware-ml
+# 1. Preprocess the labeled split once (corrected intensity, per-frame point width).
+python evaluate_labeled.py prepare \
+  --split-info /mnt/qnapdata/t4dataset/info/segdet3d/t4dataset_j6gen2_segdet3d_infos_val.pkl \
+  --dataset-root /mnt/qnapdata/t4dataset --autoware-ml-root $AML \
+  --output-dir data/ptv3_labeled_val_cache
+# 2. One run per graph set; the encoder feeds both heads on one CUDA stream.
+python evaluate_labeled.py infer --cache-dir data/ptv3_labeled_val_cache \
+  --model-dir $HOME/autoware_data/ml_models/ptv3 --output-dir data/ptv3_labeled_eval/fp16 \
+  --trt-plugins $HOME/autoware_data/plugins/libautoware_tensorrt_plugins.so --max-voxels 256000
+python evaluate_labeled.py infer --cache-dir data/ptv3_labeled_val_cache \
+  --model-dir data/ptv3_quantized_no_mha --output-dir data/ptv3_labeled_eval/int8_no_mha \
+  --trt-plugins $HOME/autoware_data/plugins/libautoware_tensorrt_plugins.so --max-voxels 256000
+# 3. Metric suites, paired deltas and scene-bootstrap intervals.
+python evaluate_labeled.py score --cache-dir data/ptv3_labeled_val_cache --autoware-ml-root $AML \
+  --runs fp16=data/ptv3_labeled_eval/fp16 int8_no_mha=data/ptv3_labeled_eval/int8_no_mha \
+  --reference fp16 --output data/ptv3_labeled_eval/score.json
+```
+
+Two things to know before reading the numbers. The labeled pool stores 7 floats
+per point and is about 2.7x denser than the `db_*` calibration pool, so the
+TensorRT profiles come from the labeled frames themselves. `--max-voxels 256000`
+matches the deployed node's encoder profile (`voxels_num` in `ptv3.param.yaml`):
+the Autoware spconv plugin sizes its index-pair buffer for that many voxels and
+aborts the process on denser frames, which the node itself avoids by dropping
+voxels over the limit. Frames within a scene are near-duplicates, so every
+interval resamples scenes, not frames; the effective sample size is the scene
+count (14 on val).
 
 ## TensorRT benchmark comparison
 
@@ -211,3 +321,92 @@ when a tensor's baseline is entirely zero.
 Use a separate labeled validation/test split for accuracy metrics; calibration
 batches measure runtime and numerical drift only. Add `--reuse-engines` to
 benchmark existing engines without rebuilding them.
+
+## Full-pipeline benchmark
+
+`benchmark.py` times each graph on its own, and it replays head inputs that were
+captured from the **FP16** encoder — so its head numbers describe head-only
+drift. Deployment runs the quantized encoder into the quantized head, where the
+two error sources compound. `pipeline.py` chains them: it runs both engines on
+one CUDA stream and hands the encoder's device-resident `point_feat_*` outputs
+straight to the head, with no host round trip.
+
+```bash
+python pipeline.py \
+  --baseline-dir "$HOME/autoware_data/ml_models/ptv3" \
+  --quantized-dir data/ptv3_quantized_no_mha \
+  --calibration-dir data/ptv3_calibration \
+  --pipeline seg3d \
+  --trt-plugins "$HOME/autoware_data/plugins/libautoware_tensorrt_plugins.so" \
+  --max-frames 64 --warmup 10 --iterations 100 \
+  --accuracy-sweep --stage-attribution \
+  --output-dir data/ptv3_pipeline_seg3d
+```
+
+`--pipeline` selects the head: `det3d` or `seg3d`. Latency is reported split
+per stage as well as end to end, so it is visible which of the two a change
+moved. Both stages are bound before the timed region, so the CUDA events cover
+only the two `execute_async_v3` launches.
+
+- `--accuracy-sweep` compares both variants on every replay frame and reports
+  the spread, rather than only the last timed frame.
+- `--stage-attribution` additionally sweeps the two mixed pipelines — FP16
+  encoder with INT8 head, and INT8 encoder with FP16 head — against the same
+  FP16 reference. Quantizing both at once cannot say which stage spent the
+  accuracy budget; this splits it.
+- `--profile-iterations` works as it does in `benchmark.py`, profiling both
+  stages in a separate chained pass.
+
+The detection head's per-query outputs (`center`, `dim`, `rot`, `vel`, …) are
+indexed by object query, and each variant picks its own query set from the
+heatmap. The report flags those tensors `query_indexed` and adds a
+`proposal_agreement` top-K overlap on `dense_heatmap`, which is the only
+detection output indexed by BEV cell and therefore comparable between variants.
+
+Measured results for both pipelines are in [`report.md`](report.md) section 9.
+
+## Swapping the sparse-convolution backend
+
+The `autoware` domain ops are only names: whichever plugin library is loaded
+provides `GetIndicePairsImplicitGemm`, `ImplicitGemm`, `Argsort` and
+`SegmentCSR`. Every script here takes the library through `--trt-plugins`, so a
+different sparse-convolution implementation is a different path, with nothing
+re-exported. [rulebook](https://github.com/tier4/spconv-replacement)'s
+`librulebook_trt_plugins.so` is one such drop-in: it registers the same four
+plugin names (its own CUTLASS implicit GEMM for the two sparse-conv ops, and the
+vendored Autoware `Argsort`/`SegmentCSR`), so the encoder and segmentation head
+bind to it as-is.
+
+Two rules when comparing backends:
+
+- **One plugin library per process.** Both libraries register the same plugin
+  names, and TensorRT's registry keeps whichever registered first, so never pass
+  both to one run. `dump_outputs.py` writes one variant's per-frame outputs so
+  that two libraries can be compared across processes with `compare_dumps.py`.
+- **Calibrate the plugin at the precision it implements.** Model Optimizer
+  calibrates the exported FP32 graph on the TensorRT EP without the FP16 flag.
+  The Autoware plugin has fp32 kernels; rulebook has fp16/bf16/fp8 only, so its
+  calibration engine fails with `could not find any supported formats consistent
+  with input/output data types` (and ONNX Runtime's CPU fallback then reports a
+  misleading `Argsort` error). Pass `--trt-plugins-precision ImplicitGemm:fp16`
+  and Model Optimizer casts that op's float inputs to fp16 and its output back
+  before calibration — which is also the precision the deployed FP16 engine runs
+  it at.
+
+```bash
+RB=/path/to/spconv-replacement/build-trt/librulebook_trt_plugins.so
+python quantize.py --calibration-dir data/ptv3_calibration_v2 --models encoder \
+  --trt-plugins "$RB" --trt-plugins-precision ImplicitGemm:fp16 --disable-mha-qdq \
+  --output-dir data/ptv3_rulebook/quantized_rulebook_no_mha
+python benchmark.py --baseline-dir "$HOME/autoware_data/ml_models/ptv3" \
+  --quantized-dir data/ptv3_rulebook/quantized_rulebook_no_mha \
+  --calibration-dir data/ptv3_calibration_v2 --models encoder --trt-plugins "$RB" \
+  --max-frames 64 --warmup 10 --iterations 100 --output-dir data/ptv3_rulebook/bench_rulebook_no_mha
+```
+
+`RULEBOOK_KERNELS=1` in the environment makes the rulebook plugin print the
+kernel each convolution node runs on. Its library links the TensorRT and CUDA
+runtimes it was built against through an RPATH, so only the Autoware plugin
+needs the `LD_LIBRARY_PATH` recipe above.
+
+Measured results with both backends are in [`report.md`](report.md) section 10.
