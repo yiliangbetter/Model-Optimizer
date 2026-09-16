@@ -24,11 +24,14 @@ TensorRT execution provider with the Autoware sparse-convolution plugins.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 from ptv3_preprocess import (
+    LOAD_DIM,
     STAGE_COUNT,
     add_autoware_ml_to_path,
     det3d_head_inputs,
@@ -76,23 +79,49 @@ def find_scene_frames(dataset_root: Path, datasets: Sequence[str] | None) -> lis
     return scenes
 
 
-def select_frames(scenes: Sequence[Sequence[Path]], num_frames: int, stride: int) -> list[Path]:
+def select_frames(
+    scenes: Sequence[Sequence[Path]],
+    num_frames: int,
+    stride: int,
+    scene_offset: int = 0,
+    frame_offset: int = 0,
+) -> list[Path]:
     """Pick calibration frames round-robin across scenes.
 
     Cycling scenes rather than draining them in order keeps the calibration set
     spread over different locations and traffic conditions instead of
     concentrating it in the first few recordings.
 
+    Selection is deterministic, so the two offsets are what makes a *held-out*
+    draw possible: with the same ``num_frames`` and ``stride``, a non-zero
+    ``scene_offset`` yields a scene-disjoint set of frames, and a non-zero
+    ``frame_offset`` yields different frames from the same scenes. Evaluating
+    on the default draw measures quantization error exactly where calibration
+    minimized it, which is not evidence about deployment.
+
     Args:
         scenes: Sweep paths grouped by scene.
         num_frames: Number of frames to select.
         stride: Sweep stride applied inside each scene, to avoid near-duplicate
             consecutive frames.
+        scene_offset: Rotate the scene order by this many scenes before the
+            round robin. Frames drawn one-per-scene are scene-disjoint from the
+            default draw once this exceeds that draw's scene count.
+        frame_offset: Start the per-scene stride at this sweep index instead of
+            0, giving different frames from the same scenes.
 
     Returns:
         Selected sweep paths.
     """
-    per_scene = [list(sweeps[::stride]) for sweeps in scenes]
+    if scene_offset < 0 or frame_offset < 0:
+        raise ValueError(
+            f"Offsets must be non-negative, got scene_offset={scene_offset} "
+            f"frame_offset={frame_offset}"
+        )
+    if scenes and scene_offset:
+        scene_offset %= len(scenes)
+        scenes = [*scenes[scene_offset:], *scenes[:scene_offset]]
+    per_scene = [list(sweeps[frame_offset::stride]) for sweeps in scenes]
     selected: list[Path] = []
     for index in range(max((len(sweeps) for sweeps in per_scene), default=0)):
         for sweeps in per_scene:
@@ -158,7 +187,11 @@ def make_encoder_session(encoder_onnx: Path, trt_plugins: Sequence[Path]):
 
 
 def iter_batches(
-    frames: Sequence[Path], session, with_heads: bool
+    frames: Sequence[Path],
+    session,
+    with_heads: bool,
+    head_features: bool = True,
+    load_dims: Sequence[int] | None = None,
 ) -> Iterator[tuple[Path, dict[str, dict[str, np.ndarray]]]]:
     """Yield per-model calibration feeds for each frame.
 
@@ -166,19 +199,37 @@ def iter_batches(
         frames: Sweep paths to preprocess.
         session: Encoder ORT session, or ``None`` to emit encoder batches only.
         with_heads: Whether to also emit segmentation and detection head batches.
+        head_features: Whether head batches carry the encoder's ``point_feat_*``
+            outputs. Calibrating a head in isolation needs them; chaining the
+            real encoder into the head does not, and they are the bulk of a
+            head batch. ``pipeline.py`` overwrites them with live encoder output
+            regardless, so dropping them removes a path for FP16 features to
+            leak into a quantized measurement.
+        load_dims: Floats per point for each frame, when the pool is not the
+            5-wide ``db_*`` one. Defaults to :data:`ptv3_preprocess.LOAD_DIM`.
 
     Yields:
         Tuple of the source sweep path and a mapping of model name to input feed.
     """
-    for path in frames:
-        frame = preprocess_frame(load_t4_frame(path))
+    for index, path in enumerate(frames):
+        load_dim = load_dims[index] if load_dims is not None else LOAD_DIM
+        frame = preprocess_frame(load_t4_frame(path, load_dim))
         feeds = {"encoder": encoder_inputs(frame)}
         if with_heads:
-            stage_feats = session.run(
-                [f"point_feat_{stage}" for stage in range(STAGE_COUNT)], feeds["encoder"]
+            stage_feats = (
+                session.run(
+                    [f"point_feat_{stage}" for stage in range(STAGE_COUNT)], feeds["encoder"]
+                )
+                if head_features
+                else [np.empty(0, dtype=np.float32)] * STAGE_COUNT
             )
-            feeds["seg3d_head"] = seg3d_head_inputs(frame, stage_feats)
-            feeds["det3d_head"] = det3d_head_inputs(frame, stage_feats)
+            seg_feed = seg3d_head_inputs(frame, stage_feats)
+            det_feed = det3d_head_inputs(frame, stage_feats)
+            if not head_features:
+                seg_feed = {k: v for k, v in seg_feed.items() if not k.startswith("point_feat_")}
+                det_feed = {k: v for k, v in det_feed.items() if not k.startswith("point_feat_")}
+            feeds["seg3d_head"] = seg_feed
+            feeds["det3d_head"] = det_feed
         yield path, feeds
 
 
@@ -202,9 +253,29 @@ def parse_args() -> argparse.Namespace:
         "--frame-stride", type=int, default=20, help="Sweep stride applied within each scene"
     )
     parser.add_argument(
+        "--scene-offset",
+        type=int,
+        default=0,
+        help="Rotate the scene order before selecting, for a scene-disjoint held-out draw",
+    )
+    parser.add_argument(
+        "--frame-offset",
+        type=int,
+        default=0,
+        help="Start each scene's stride at this sweep index, for a frame-disjoint draw",
+    )
+    parser.add_argument(
         "--autoware-ml-root",
         type=Path,
         help="Autoware-ML checkout providing the preprocessing transforms",
+    )
+    parser.add_argument(
+        "--no-head-features",
+        action="store_true",
+        help=(
+            "Write head batches without the encoder's point_feat_* outputs. Much smaller, "
+            "and the only correct choice for accuracy runs, which chain a live encoder"
+        ),
     )
     parser.add_argument(
         "--encoder-onnx",
@@ -221,6 +292,50 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def write_manifest(args: argparse.Namespace, frames: Sequence[Path], scene_count: int) -> None:
+    """Record which frames a batch directory was built from.
+
+    Without this, a batch directory is anonymous: nothing on disk says which
+    sweeps produced it, so no later run can prove that an evaluation draw is
+    disjoint from the calibration draw. Selection is deterministic given these
+    parameters, which is what makes the record verifiable rather than merely
+    declarative.
+
+    Args:
+        args: Parsed command line arguments for this run.
+        frames: The selected sweep paths, in batch index order.
+        scene_count: Number of scenes the selection drew from.
+    """
+    manifest = {
+        "selection": {
+            "dataset_root": str(args.dataset_root),
+            "datasets": args.datasets,
+            "num_frames": args.num_frames,
+            "frame_stride": args.frame_stride,
+            "scene_offset": args.scene_offset,
+            "frame_offset": args.frame_offset,
+            "scenes_available": scene_count,
+        },
+        "frames": [
+            {
+                "index": index,
+                "lidar_path": str(path),
+                "dataset": path.parents[4].name,
+                "scene": path.parents[3].name,
+                "version": path.parents[2].name,
+                "sweep": path.name,
+                "size_bytes": path.stat().st_size,
+                "sha1": hashlib.sha1(path.read_bytes()).hexdigest(),
+            }
+            for index, path in enumerate(frames)
+        ],
+    }
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = args.output_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"Wrote manifest for {len(frames)} frames to {manifest_path}")
+
+
 def main() -> None:
     """Generate the calibration batches."""
     args = parse_args()
@@ -229,7 +344,9 @@ def main() -> None:
     scenes = find_scene_frames(args.dataset_root, args.datasets)
     if not scenes:
         raise FileNotFoundError(f"No T4dataset LiDAR sweeps found under {args.dataset_root}")
-    frames = select_frames(scenes, args.num_frames, args.frame_stride)
+    frames = select_frames(
+        scenes, args.num_frames, args.frame_stride, args.scene_offset, args.frame_offset
+    )
     if len(frames) < args.num_frames:
         print(
             f"Warning: only {len(frames)} frames available across {len(scenes)} scenes, "
@@ -237,19 +354,28 @@ def main() -> None:
         )
     print(f"Selected {len(frames)} calibration frames from {len(scenes)} scenes")
 
-    with_heads = args.encoder_onnx is not None
-    session = make_encoder_session(args.encoder_onnx, args.trt_plugins) if with_heads else None
+    with_heads = args.encoder_onnx is not None or args.no_head_features
+    head_features = not args.no_head_features
+    session = (
+        make_encoder_session(args.encoder_onnx, args.trt_plugins)
+        if with_heads and head_features
+        else None
+    )
     if not with_heads:
         print("No --encoder-onnx given: writing encoder batches only")
 
     written = dict.fromkeys(MODEL_DIRS, 0)
-    for index, (path, feeds) in enumerate(iter_batches(frames, session, with_heads)):
+    for index, (path, feeds) in enumerate(iter_batches(frames, session, with_heads, head_features)):
         for model_name, feed in feeds.items():
             batch_dir = args.output_dir / model_name
             batch_dir.mkdir(parents=True, exist_ok=True)
             np.savez(batch_dir / f"frame_{index:05d}.npz", **feed)
             written[model_name] += 1
-        print(f"[{index + 1}/{len(frames)}] {path.parents[3].name} {path.name}")
+        print(
+            f"[{index + 1}/{len(frames)}] {path.parents[4].name} {path.parents[3].name} {path.name}"
+        )
+
+    write_manifest(args, frames, len(scenes))
 
     for model_name, count in written.items():
         if count:
