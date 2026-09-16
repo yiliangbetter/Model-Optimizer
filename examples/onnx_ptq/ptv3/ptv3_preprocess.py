@@ -53,6 +53,16 @@ STAGE_COUNT = len(POOLING_STRIDES) + 1
 
 # LoadPointsFromMultiSweeps(sweeps_num=1, load_dim=5, use_dim=[0, 1, 2, 3],
 # remove_close=True) in the val/test pipeline.
+#
+# LOAD_DIM is only the fallback. Point dimensionality varies per frame across
+# T4dataset: the unlabeled `db_*` sweeps store 5 floats per point, while the
+# labeled pool stores 7 (x, y, z, intensity, channel, return_type, timestamp).
+# Autoware-ML resolves it per frame from the info entry's `num_pts_feats`
+# (transforms/point_cloud/sweeps.py), and so must any caller that mixes pools:
+# reshaping a 7-wide file as 5 raises only when the float count happens not to
+# divide by 5, and silently interleaves the fields into garbage coordinates
+# when it does. The first four fields are x, y, z, intensity either way, so
+# USE_DIM is unaffected.
 LOAD_DIM = 5
 USE_DIM = 4
 CLOSE_RADIUS = 1.0
@@ -112,11 +122,44 @@ class PTv3Frame:
     feat: torch.Tensor
     serialized_code: torch.Tensor
     pooling_metadata: tuple[PoolingMeta, ...]
+    # Populated only when preprocess_frame is asked for them. The heads predict
+    # per voxel; segmentation is scored per original point, so `inverse` is what
+    # scatters a prediction back out to the points that formed each voxel, and
+    # `origin_segment` is the ground truth already aligned to those points.
+    inverse: torch.Tensor | None = None
+    origin_segment: np.ndarray | None = None
+    origin_coord: np.ndarray | None = None
 
     @property
     def num_voxels(self) -> int:
         """Number of voxels surviving grid sampling."""
         return int(self.grid_coord.shape[0])
+
+    def scatter_to_points(self, voxel_values: np.ndarray) -> np.ndarray:
+        """Expand a per-voxel prediction back to one value per original point.
+
+        Args:
+            voxel_values: Array whose first axis is :attr:`num_voxels`.
+
+        Returns:
+            The same values indexed per point, aligned with
+            :attr:`origin_segment`.
+
+        Raises:
+            ValueError: If the frame was built without the mapping, or the
+                input is not per-voxel.
+        """
+        if self.inverse is None:
+            raise ValueError(
+                "This frame carries no inverse mapping; build it with "
+                "preprocess_frame(..., return_mapping=True) to score per point"
+            )
+        values = np.asarray(voxel_values)
+        if values.shape[0] != self.num_voxels:
+            raise ValueError(
+                f"Expected a per-voxel array with {self.num_voxels} rows, got {values.shape}"
+            )
+        return values[self.inverse.numpy()]
 
 
 def _pooling_depth(stride: int) -> int:
@@ -194,19 +237,38 @@ def build_serialized_pooling_meta(
     )
 
 
-def load_t4_frame(path: str | Path) -> np.ndarray:
+def load_t4_frame(
+    path: str | Path, load_dim: int = LOAD_DIM, return_keep_mask: bool = False
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Load one T4dataset LiDAR sweep.
 
     Args:
         path: Path to a ``.pcd.bin`` file.
+        load_dim: Floats stored per point. Pass the frame's ``num_pts_feats``
+            from its dataset info entry whenever one exists; the default suits
+            the unlabeled ``db_*`` sweeps only.
+        return_keep_mask: Also return the boolean mask of points that survived
+            the close-radius filter. Point-wise ground truth is stored per raw
+            point, so scoring needs the same mask applied to it.
 
     Returns:
         Array of shape ``(num_points, 4)`` holding ``x, y, z, intensity``, with
-        points closer than ``CLOSE_RADIUS`` to the sensor removed.
+        points closer than ``CLOSE_RADIUS`` to the sensor removed, and the
+        keep mask when ``return_keep_mask`` is set.
+
+    Raises:
+        ValueError: If the file does not hold a whole number of points at
+            ``load_dim``, which means the wrong width was supplied.
     """
-    points = np.fromfile(str(path), dtype=np.float32).reshape(-1, LOAD_DIM)[:, :USE_DIM]
+    raw = np.fromfile(str(path), dtype=np.float32)
+    if raw.size % load_dim:
+        raise ValueError(
+            f"{path} holds {raw.size} floats, which is not a multiple of load_dim={load_dim}; "
+            "pass num_pts_feats from the dataset info entry for this frame"
+        )
+    points = raw.reshape(-1, load_dim)[:, :USE_DIM]
     keep = np.linalg.norm(points[:, :2], axis=1) >= CLOSE_RADIUS
-    return points[keep]
+    return (points[keep], keep) if return_keep_mask else points[keep]
 
 
 def serialization_depth() -> torch.Tensor:
@@ -218,7 +280,11 @@ def serialization_depth() -> torch.Tensor:
     return bit_length_tensor(torch.max(axis_extents))
 
 
-def preprocess_frame(points: np.ndarray) -> PTv3Frame:
+def preprocess_frame(
+    points: np.ndarray,
+    segment: np.ndarray | None = None,
+    return_mapping: bool = False,
+) -> PTv3Frame:
     """Turn raw LiDAR points into the tensors the PTv3 ONNX graphs consume.
 
     Mirrors the ``val_transforms`` pipeline of the autoware-ml
@@ -227,6 +293,13 @@ def preprocess_frame(points: np.ndarray) -> PTv3Frame:
 
     Args:
         points: Array of shape ``(num_points, 4)`` from :func:`load_t4_frame`.
+        segment: Optional per-point ground-truth labels, aligned with ``points``.
+            They are carried through the range filter by the transform itself —
+            it applies its mask to every aligned per-point array in the sample —
+            so they end up aligned with the points that reach grid sampling,
+            which is what ``val_transforms`` calls ``origin_segment``.
+        return_mapping: Retain the grid-sampling ``inverse`` index, needed to
+            score a per-voxel prediction against per-point labels.
 
     Returns:
         Preprocessed tensors for one frame.
@@ -243,9 +316,22 @@ def preprocess_frame(points: np.ndarray) -> PTv3Frame:
         # outside the distribution its first layer expects.
         "strength": np.ascontiguousarray(points[:, 3:4] / INTENSITY_SCALE, dtype=np.float32),
     }
+    if segment is not None:
+        if segment.shape[0] != points.shape[0]:
+            raise ValueError(
+                f"segment has {segment.shape[0]} labels for {points.shape[0]} points; "
+                "apply the close-radius keep mask from load_t4_frame to it first"
+            )
+        sample["segment"] = np.ascontiguousarray(segment)
     sample = PointsRangeFilter(point_cloud_range=POINT_CLOUD_RANGE)(sample)
     if sample["coord"].shape[0] == 0:
         raise ValueError("No points remain inside the configured point cloud range")
+    # Taken before grid sampling on purpose: segmentation is scored on these
+    # points, not on the voxel centres the network actually sees. The coords go
+    # with them, because the metric suite buckets points into range bands by
+    # their true distance from the sensor.
+    origin_segment = sample.get("segment")
+    origin_coord = np.array(sample["coord"], copy=True)
     sample = GridSample(
         grid_size=GRID_SIZE,
         point_cloud_range=POINT_CLOUD_RANGE,
@@ -278,11 +364,15 @@ def preprocess_frame(points: np.ndarray) -> PTv3Frame:
         stage_grid_coord = meta.grid_coord
         stage_order = meta.serialized_order
 
+    inverse = sample.get("inverse") if return_mapping else None
     return PTv3Frame(
         grid_coord=point["grid_coord"],
         feat=point["feat"],
         serialized_code=point["serialized_code"],
         pooling_metadata=tuple(metadata),
+        inverse=torch.from_numpy(np.asarray(inverse)).long() if inverse is not None else None,
+        origin_segment=origin_segment if return_mapping else None,
+        origin_coord=origin_coord if return_mapping else None,
     )
 
 
