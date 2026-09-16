@@ -56,6 +56,9 @@ STAGE_COUNT = len(POOLING_STRIDES) + 1
 LOAD_DIM = 5
 USE_DIM = 4
 CLOSE_RADIUS = 1.0
+# autoware_ml.transforms.point_cloud.formatting.PreparePointCloudInput divides
+# raw intensity by this before the network sees it.
+INTENSITY_SCALE = 255.0
 
 # Field order of autoware_ml SerializedPoolingMeta. The encoder graph consumes
 # every field except `cluster`, which only drives head-side unpooling.
@@ -235,7 +238,10 @@ def preprocess_frame(points: np.ndarray) -> PTv3Frame:
 
     sample: dict[str, np.ndarray] = {
         "coord": np.ascontiguousarray(points[:, :3], dtype=np.float32),
-        "strength": np.ascontiguousarray(points[:, 3:4], dtype=np.float32),
+        # PreparePointCloudInput normalizes intensity to [0, 1]; the network was
+        # trained on that scale, and raw 0-255 strength puts every point far
+        # outside the distribution its first layer expects.
+        "strength": np.ascontiguousarray(points[:, 3:4] / INTENSITY_SCALE, dtype=np.float32),
     }
     sample = PointsRangeFilter(point_cloud_range=POINT_CLOUD_RANGE)(sample)
     if sample["coord"].shape[0] == 0:
