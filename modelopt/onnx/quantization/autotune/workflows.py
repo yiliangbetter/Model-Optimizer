@@ -148,7 +148,7 @@ def _region_matches_filter(region, graph, filter_patterns: list[str]) -> bool:
     if not filter_patterns:
         return True
 
-    node_indices = region.get_all_nodes_recursive()
+    node_indices = region.get_region_nodes_and_descendants()
 
     for node_idx in node_indices:
         if node_idx < len(graph.nodes):
