@@ -21,7 +21,9 @@ Note: Full integration tests with TensorRT benchmarking should be in separate in
 """
 
 import os
+import random
 import tempfile
+from unittest.mock import patch
 
 import numpy as np
 import onnx
@@ -31,6 +33,7 @@ from _test_utils.onnx.quantization.autotune.models import _create_simple_conv_on
 
 from modelopt.onnx.quantization.autotune import Config, QDQAutotuner, RegionPattern
 from modelopt.onnx.quantization.autotune.common import PatternCache, RegionType
+from modelopt.onnx.quantization.autotune.insertion_points import NodeInputInsertionPoint
 
 
 @pytest.fixture
@@ -332,3 +335,83 @@ class TestQDQAutotuner:
                 assert pattern_sig in profiled_patterns
         else:
             pytest.skip("No regions discovered")
+
+
+class TestInsertionPointMutation:
+    """Behavior of the _mutate_insertion_points mutation operator."""
+
+    ALL_POINTS = [NodeInputInsertionPoint(node_index=i, input_index=0) for i in range(10)]
+
+    @staticmethod
+    def _keys(points):
+        return {(p.node_index, p.input_index) for p in points}
+
+    def _mutate(self, autotuner, base_keys, mutation_type, max_mutations=3):
+        """Run one mutation with the mutation type pinned instead of sampled."""
+        with patch.object(random, "choice", lambda _choices: mutation_type):
+            return autotuner._mutate_insertion_points(
+                set(base_keys), self.ALL_POINTS, "node input points", max_mutations
+            )
+
+    def test_both_never_retracts_its_own_additions(self, simple_conv_model):
+        """'both' must be an add *and* a remove, not a partial undo of its additions."""
+        autotuner = QDQAutotuner(simple_conv_model)
+        base_keys = self._keys(self.ALL_POINTS[:4])
+
+        for _ in range(200):
+            keys = self._keys(self._mutate(autotuner, base_keys, "both"))
+            assert keys - base_keys, "'both' dropped every point it had just added"
+            assert base_keys - keys, "'both' removed nothing from the base points"
+            assert len(keys - base_keys) <= 3
+            assert len(base_keys - keys) <= 3
+
+    def test_both_on_empty_base_only_adds(self, simple_conv_model):
+        """With no base points there is nothing removable, so 'both' degrades to 'add'."""
+        autotuner = QDQAutotuner(simple_conv_model)
+
+        for _ in range(50):
+            assert 1 <= len(self._mutate(autotuner, set(), "both")) <= 3
+
+    def test_both_on_saturated_base_still_removes(self, simple_conv_model):
+        """With every point already selected there is nothing to add, but removal still runs."""
+        autotuner = QDQAutotuner(simple_conv_model)
+        base_keys = self._keys(self.ALL_POINTS)
+
+        for _ in range(50):
+            keys = self._keys(self._mutate(autotuner, base_keys, "both"))
+            assert 1 <= len(base_keys - keys) <= 3
+
+    def test_add_only_preserves_base(self, simple_conv_model):
+        """'add' must never shrink the base set."""
+        autotuner = QDQAutotuner(simple_conv_model)
+        base_keys = self._keys(self.ALL_POINTS[:4])
+
+        for _ in range(50):
+            keys = self._keys(self._mutate(autotuner, base_keys, "add"))
+            assert base_keys <= keys
+            assert 1 <= len(keys - base_keys) <= 3
+
+    def test_remove_only_shrinks_base(self, simple_conv_model):
+        """'remove' must never introduce a point that was not in the base set."""
+        autotuner = QDQAutotuner(simple_conv_model)
+        base_keys = self._keys(self.ALL_POINTS[:4])
+
+        for _ in range(50):
+            keys = self._keys(self._mutate(autotuner, base_keys, "remove"))
+            assert keys <= base_keys
+            assert 1 <= len(base_keys - keys) <= 3
+
+    def test_result_preserves_all_points_order(self, simple_conv_model):
+        """Rehydration returns objects from all_points, in all_points order."""
+        autotuner = QDQAutotuner(simple_conv_model)
+        result = self._mutate(autotuner, self._keys(self.ALL_POINTS[:4]), "both")
+
+        assert all(p in self.ALL_POINTS for p in result)
+        assert result == sorted(result, key=self.ALL_POINTS.index)
+
+    def test_unknown_point_type_returns_empty(self, simple_conv_model):
+        """An unrecognized point type yields no insertion points."""
+        autotuner = QDQAutotuner(simple_conv_model)
+        base_keys = self._keys(self.ALL_POINTS[:4])
+
+        assert autotuner._mutate_insertion_points(base_keys, self.ALL_POINTS, "bogus", 3) == []

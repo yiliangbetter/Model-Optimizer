@@ -959,7 +959,11 @@ class QDQAutotunerBase:
     def _mutate_insertion_points(
         self, base_points, all_points, point_type: str, max_mutations: int
     ) -> list:
-        """Mutate a set of insertion points by adding, removing, or both."""
+        """Mutate a set of insertion points by adding, removing, or both.
+
+        In "both" mode the removal phase draws only from the base points, so a point
+        added by this mutation is never retracted by the same mutation.
+        """
         key_fn = {
             "node input points": lambda p: (p.node_index, p.input_index),
             "region composite points": lambda p: (p.region_index, p.input_index),
@@ -972,6 +976,7 @@ class QDQAutotunerBase:
         current_points = set(base_points)
         initial_count = len(current_points)
         mutation_type = random.choice(["add", "remove", "both"])
+        added_keys: set = set()
 
         if mutation_type in ["add", "both"] and len(current_points) < len(all_points):
             all_keys = {key_fn(p) for p in all_points}
@@ -979,16 +984,18 @@ class QDQAutotunerBase:
             if available_keys:
                 max_add = min(max_mutations, len(available_keys))
                 num_to_add = random.randint(1, max_add)
-                to_add = random.sample(list(available_keys), num_to_add)
-                current_points.update(to_add)
+                added_keys = set(random.sample(list(available_keys), num_to_add))
+                current_points.update(added_keys)
 
-        if mutation_type in ["remove", "both"] and current_points:
-            max_remove = min(max_mutations, len(current_points))
-            num_to_remove = random.randint(1, max_remove) if len(current_points) > 1 else 1
-            num_to_remove = min(num_to_remove, len(current_points))
-            to_remove = random.sample(list(current_points), num_to_remove)
-            for p in to_remove:
-                current_points.discard(p)
+        if mutation_type in ["remove", "both"]:
+            # Points added above are off-limits here: "both" must be an add *and* a
+            # remove, never a partial undo of its own additions.
+            removable_keys = current_points - added_keys
+            if removable_keys:
+                max_remove = min(max_mutations, len(removable_keys))
+                num_to_remove = random.randint(1, max_remove)
+                to_remove = random.sample(list(removable_keys), num_to_remove)
+                current_points.difference_update(to_remove)
 
         logger.debug(
             f"Mutated {point_type}: {initial_count} → {len(current_points)} ({mutation_type})"
