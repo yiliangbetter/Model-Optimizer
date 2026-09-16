@@ -124,10 +124,13 @@ class Args:
     quantize_mode: str
     calibration_method: str
     trt_plugins: list[Path] = field(default_factory=list)
+    trt_plugins_precision: list[str] = field(default_factory=list)
     high_precision_dtype: str = "fp16"
+    disable_mha_qdq: bool = False
     autotune_mode: str | None = None
     autotune_output_dir: Path | None = None
     autotune_frame: Path | None = None
+    autotune_node_filter: list[str] = field(default_factory=list)
 
 
 @contextmanager
@@ -156,6 +159,7 @@ def autotune_settings(name: str, calibration_dir: Path, args: Args) -> Iterator[
             "autotune_warmup_runs": preset["warmup_runs"],
             "autotune_timing_runs": preset["timing_runs"],
             "autotune_output_dir": str(output_dir / name) if output_dir else None,
+            "autotune_node_filter_list": args.autotune_node_filter or None,
         }
 
 
@@ -199,7 +203,9 @@ def quantize_model(name: str, args: Args) -> Path:
             calibration_method=args.calibration_method,
             calibration_eps=list(spec.calibration_eps),
             trt_plugins=[str(path) for path in args.trt_plugins] or None,
+            trt_plugins_precision=args.trt_plugins_precision or None,
             high_precision_dtype=args.high_precision_dtype,
+            disable_mha_qdq=args.disable_mha_qdq,
             output_path=str(output_path),
             **autotune_kwargs,
         )
@@ -246,10 +252,35 @@ def parse_args() -> Args:
         help="TensorRT plugin .so files implementing the 'autoware' custom ops",
     )
     parser.add_argument(
+        "--trt-plugins-precision",
+        nargs="+",
+        default=[],
+        metavar="OP:PRECISION",
+        help=(
+            "Precision to calibrate a custom op at, as <op_type>:<precision>, e.g. "
+            "ImplicitGemm:fp16. Calibration runs the graph at its exported FP32 "
+            "precision, so a plugin that only implements fp16/bf16/fp8 kernels -- "
+            "librulebook_trt_plugins.so, unlike the spconv-backed Autoware plugin -- "
+            "cannot be fed by TensorRT and the calibration engine fails to build. "
+            "Model Optimizer then casts that op's float inputs to fp16 and its outputs "
+            "back, which is also the precision the deployed FP16 engine runs it at"
+        ),
+    )
+    parser.add_argument(
         "--high-precision-dtype",
         choices=("fp16", "fp32"),
         default="fp16",
         help="Precision kept for non-quantized regions; Autoware deploys PTv3 in FP16",
+    )
+    parser.add_argument(
+        "--disable-mha-qdq",
+        action="store_true",
+        help=(
+            "Leave the two attention batched matmuls in FP16. Softmax cannot run in INT8, "
+            "so quantizing them forces a dequantize/requantize round trip inside TensorRT's "
+            "fused MHA kernel that costs more than the INT8 matmuls save at PTv3's window "
+            "sizes; see report.md section 6"
+        ),
     )
     parser.add_argument(
         "--autotune",
@@ -276,6 +307,20 @@ def parse_args() -> Args:
             "(default: the batch of median size)"
         ),
     )
+    parser.add_argument(
+        "--autotune-node-filter",
+        nargs="+",
+        default=[],
+        metavar="GLOB",
+        help=(
+            "Only search regions containing a node whose name matches one of these "
+            "wildcard patterns, e.g. '*/Gemm*' '*/MatMul*'. Regions made only of "
+            "elementwise, normalization or plugin ops gain nothing from INT8, and "
+            "letting the search rank Q/DQ placements inside them fits measurement "
+            "noise; confining it to the matmul-bearing regions removes that failure "
+            "mode and shrinks the search"
+        ),
+    )
     parsed = parser.parse_args()
     models = list(MODEL_SPECS) if "all" in parsed.models else parsed.models
     return Args(
@@ -286,12 +331,15 @@ def parse_args() -> Args:
         quantize_mode=parsed.quantize_mode,
         calibration_method=parsed.calibration_method,
         trt_plugins=[path.expanduser() for path in parsed.trt_plugins],
+        trt_plugins_precision=parsed.trt_plugins_precision,
         high_precision_dtype=parsed.high_precision_dtype,
+        disable_mha_qdq=parsed.disable_mha_qdq,
         autotune_mode=parsed.autotune_mode,
         autotune_output_dir=(
             parsed.autotune_output_dir.expanduser() if parsed.autotune_output_dir else None
         ),
         autotune_frame=parsed.autotune_frame.expanduser() if parsed.autotune_frame else None,
+        autotune_node_filter=parsed.autotune_node_filter,
     )
 
 
