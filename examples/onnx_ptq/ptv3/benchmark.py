@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import os
 import re
 import statistics
 import time
@@ -242,7 +243,11 @@ def _build_engine(
     # The INT8 export keeps numerically sensitive layers in FP16.  Enable
     # mixed precision explicitly; TensorRT will still honor INT8 layer
     # annotations from the quantized ONNX graph.
-    if hasattr(trt.BuilderFlag, "FP16"):
+    # PTV3_TRT_PRECISION=fp32 builds pure FP32 engines instead, for models whose activations
+    # overflow FP16 (the retrained large-head-dim PTv3 does) and for precision-drift attribution.
+    if os.environ.get("PTV3_TRT_PRECISION", "fp16").lower() != "fp32" and hasattr(
+        trt.BuilderFlag, "FP16"
+    ):
         config.set_flag(trt.BuilderFlag.FP16)
     profile = builder.create_optimization_profile()
     shapes = _profile_shapes(batches)
