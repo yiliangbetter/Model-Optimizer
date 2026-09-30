@@ -127,6 +127,7 @@ class Args:
     trt_plugins_precision: list[str] = field(default_factory=list)
     high_precision_dtype: str = "fp16"
     disable_mha_qdq: bool = False
+    nodes_to_exclude: list[str] = field(default_factory=list)
     autotune_mode: str | None = None
     autotune_output_dir: Path | None = None
     autotune_frame: Path | None = None
@@ -206,6 +207,7 @@ def quantize_model(name: str, args: Args) -> Path:
             trt_plugins_precision=args.trt_plugins_precision or None,
             high_precision_dtype=args.high_precision_dtype,
             disable_mha_qdq=args.disable_mha_qdq,
+            nodes_to_exclude=list(args.nodes_to_exclude) or None,
             output_path=str(output_path),
             **autotune_kwargs,
         )
@@ -295,6 +297,18 @@ def parse_args() -> Args:
         ),
     )
     parser.add_argument(
+        "--nodes-to-exclude",
+        nargs="+",
+        default=[],
+        metavar="REGEX",
+        help=(
+            "Leave nodes whose names match any of these regular expressions in "
+            "high precision, e.g. '^/bbox_head/heatmap_head/' to keep the detection "
+            "head's classification path out of INT8. Stage attribution on labelled "
+            "frames is what motivates a pattern; see validation_plan.md section 11"
+        ),
+    )
+    parser.add_argument(
         "--autotune-output-dir",
         type=Path,
         help="Where Autotune writes its state, pattern cache and per-region logs",
@@ -334,6 +348,7 @@ def parse_args() -> Args:
         trt_plugins_precision=parsed.trt_plugins_precision,
         high_precision_dtype=parsed.high_precision_dtype,
         disable_mha_qdq=parsed.disable_mha_qdq,
+        nodes_to_exclude=parsed.nodes_to_exclude,
         autotune_mode=parsed.autotune_mode,
         autotune_output_dir=(
             parsed.autotune_output_dir.expanduser() if parsed.autotune_output_dir else None

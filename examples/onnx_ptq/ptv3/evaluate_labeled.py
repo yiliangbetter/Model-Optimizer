@@ -257,12 +257,44 @@ def _strip(batch: dict[str, np.ndarray], prefix: str) -> dict[str, np.ndarray]:
     return {key[len(prefix) :]: value for key, value in batch.items() if key.startswith(prefix)}
 
 
+def _calibration_scenes(manifests: Sequence[Path]) -> set[str]:
+    """``dataset/scene`` directories the calibration batches were drawn from."""
+    scenes: set[str] = set()
+    for path in manifests:
+        for entry in json.loads(path.read_text())["frames"]:
+            scenes.add(f"{entry['dataset']}/{entry['scene']}")
+    return scenes
+
+
 def cmd_prepare(args: argparse.Namespace) -> None:
     pp.add_autoware_ml_to_path(args.autoware_ml_root)
     frames = t4_splits.load_split(args.split_info, args.dataset_root)
     classes = t4_splits.load_segmentation_classes(args.autoware_ml_root)
     detection = load_detection_config(args.autoware_ml_root)
     gt_transforms = build_gt_transforms(detection)
+    # A split labels what its dataset was annotated for: the lidarseg databases
+    # carry point labels and no boxes, the detection databases the reverse. Record
+    # which tasks this cache can score so ``score`` does not treat an unlabeled
+    # task as a run of empty ground truth.
+    label_tasks = [
+        task
+        for task, present in (
+            ("segmentation", any(frame.semantic_mask_path for frame in frames)),
+            ("detection", any(frame.instances for frame in frames)),
+        )
+        if present
+    ]
+    if not label_tasks:
+        raise ValueError(f"{args.split_info} has neither point labels nor boxes")
+    # Frames whose scene supplied calibration batches would make INT8 ranges
+    # in-sample for the evaluation; drop them before any subsampling.
+    excluded_scenes = _calibration_scenes(args.exclude_calibration_manifest)
+    excluded = [
+        frame.index
+        for frame in frames
+        if any(scene in str(frame.lidar_path) for scene in excluded_scenes)
+    ]
+    frames = [frame for frame in frames if frame.index not in set(excluded)]
     selected = frames[:: args.frame_stride]
     if args.max_frames:
         selected = selected[: args.max_frames]
@@ -275,6 +307,9 @@ def cmd_prepare(args: argparse.Namespace) -> None:
         "autoware_ml_root": str(args.autoware_ml_root),
         "autoware_ml_commit": _git_sha(Path(args.autoware_ml_root)),
         "modelopt_commit": _git_sha(_EXAMPLE_DIR),
+        "label_tasks": label_tasks,
+        "excluded_calibration_scenes": sorted(excluded_scenes),
+        "excluded_frames": excluded,
         "frame_stride": args.frame_stride,
         "intensity_scale": pp.INTENSITY_SCALE,
         "close_radius": pp.CLOSE_RADIUS,
@@ -303,7 +338,10 @@ def cmd_prepare(args: argparse.Namespace) -> None:
         points, keep = pp.load_t4_frame(
             frame.lidar_path, load_dim=frame.num_pts_feats, return_keep_mask=True
         )
-        labels = t4_splits.load_semantic_labels(frame, classes)[keep]
+        if frame.semantic_mask_path is not None:
+            labels = t4_splits.load_semantic_labels(frame, classes)[keep]
+        else:
+            labels = np.full(int(keep.sum()), classes.ignore_index, dtype=np.int64)
         processed = pp.preprocess_frame(points, segment=labels, return_mapping=True)
         encoder_feed = pp.encoder_inputs(processed)
         stage_counts = [processed.num_voxels] + [
@@ -385,10 +423,15 @@ def cmd_prepare(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------- infer
 
 
-def resolve_model_files(model_dir: Path) -> dict[str, Path]:
-    """Pick the quantized file name where one exists, else the FP16 one."""
+def resolve_model_files(model_dir: Path, models: Sequence[str] | None = None) -> dict[str, Path]:
+    """Pick the quantized file name where one exists, else the FP16 one.
+
+    ``models`` restricts the lookup, for directories that hold a single
+    re-quantized stage (``quantize.py --models det3d_head``).
+    """
     resolved = {}
-    for model, names in MODEL_FILES.items():
+    for model in models or MODEL_FILES:
+        names = MODEL_FILES[model]
         candidates = [model_dir / name for name in reversed(names)]
         found = next((path for path in candidates if path.is_file()), None)
         if found is None:
@@ -530,6 +573,15 @@ def cmd_infer(args: argparse.Namespace) -> None:
     if skipped:
         print(f"skipping {len(skipped)} frames above {args.max_voxels} voxels", flush=True)
     onnx_paths = resolve_model_files(args.model_dir)
+    # Stage attribution: swap one stage's graph for another directory's, so a
+    # loss can be assigned to the encoder or to a head rather than to "INT8".
+    for spec in args.stage_model_dir:
+        stage, _, directory = spec.partition("=")
+        if stage not in onnx_paths or not directory:
+            raise ValueError(
+                f"--stage-model-dir wants STAGE=DIR with STAGE in {sorted(onnx_paths)}, got {spec!r}"
+            )
+        onnx_paths[stage] = resolve_model_files(Path(directory), [stage])[stage]
     stages = {"encoder": onnx_paths["encoder"], **{head: onnx_paths[head] for head in HEADS}}
     args.output_dir.mkdir(parents=True, exist_ok=True)
     engine_paths = {stage: args.output_dir / "engines" / f"{stage}.engine" for stage in stages}
@@ -809,6 +861,14 @@ def cmd_score(args: argparse.Namespace) -> None:
     from autoware_ml.models.detection3d.task_modules.bbox_coders import TransFusionBBoxCoder
 
     manifest = json.loads((args.cache_dir / "manifest.json").read_text())
+    # Score only the tasks this cache has ground truth for; a detection-only
+    # database would otherwise be scored as if every point were unlabeled and a
+    # lidarseg database as if every frame held no objects.
+    labeled = set(manifest.get("label_tasks", ["segmentation", "detection"]))
+    tasks = labeled if args.tasks == "auto" else {args.tasks}
+    if not tasks <= labeled:
+        raise ValueError(f"{args.cache_dir} carries labels for {sorted(labeled)}, not {args.tasks}")
+    do_seg, do_det = "segmentation" in tasks, "detection" in tasks
     classes = t4_splits.SegmentationClasses(
         class_mapping=manifest["segmentation"]["class_mapping"],
         num_classes=manifest["segmentation"]["num_classes"],
@@ -861,30 +921,34 @@ def cmd_score(args: argparse.Namespace) -> None:
     started = time.perf_counter()
     for position, entry in enumerate(frames):
         cached = np.load(args.cache_dir / _frame_name(entry["index"]))
-        inverse = cached["inverse"]
-        target = cached["origin_segment"].astype(np.int64)
-        coord = cached["origin_coord"]
-        truth = {
-            "boxes": torch.from_numpy(cached["gt_boxes"]),
-            "labels": torch.from_numpy(cached["gt_labels"]),
-            "num_points": torch.from_numpy(cached["gt_num_points"]),
-        }
+        if do_seg:
+            inverse = cached["inverse"]
+            target = cached["origin_segment"].astype(np.int64)
+            coord = cached["origin_coord"]
+        if do_det:
+            truth = {
+                "boxes": torch.from_numpy(cached["gt_boxes"]),
+                "labels": torch.from_numpy(cached["gt_labels"]),
+                "num_points": torch.from_numpy(cached["gt_num_points"]),
+            }
         for name, path in runs.items():
             out = np.load(path / _frame_name(entry["index"]))
-            pred = out["seg_pred_labels"].astype(np.int64)[inverse]
-            confusion[name][position] = _confusion_stack(
-                pred, target, coord, seg_ranges, num_classes, ignore
-            )
-            if name == args.reference:
-                seg_suite.update(
-                    {
-                        "seg_pred_labels": torch.from_numpy(pred),
-                        "seg_target_labels": torch.from_numpy(target),
-                        "seg_coord": torch.from_numpy(coord),
-                    }
+            if do_seg:
+                pred = out["seg_pred_labels"].astype(np.int64)[inverse]
+                confusion[name][position] = _confusion_stack(
+                    pred, target, coord, seg_ranges, num_classes, ignore
                 )
-            det_out = {key: out[f"det_{key}"] for key in _DET_OUTPUTS}
-            detections[name].append((_decode_detections(det_out, coder, detection), truth))
+                if name == args.reference:
+                    seg_suite.update(
+                        {
+                            "seg_pred_labels": torch.from_numpy(pred),
+                            "seg_target_labels": torch.from_numpy(target),
+                            "seg_coord": torch.from_numpy(coord),
+                        }
+                    )
+            if do_det:
+                det_out = {key: out[f"det_{key}"] for key in _DET_OUTPUTS}
+                detections[name].append((_decode_detections(det_out, coder, detection), truth))
         if (position + 1) % 25 == 0 or position + 1 == len(frames):
             print(
                 f"scored {position + 1}/{len(frames)} frames ({time.perf_counter() - started:.0f}s)",
@@ -892,13 +956,14 @@ def cmd_score(args: argparse.Namespace) -> None:
             )
 
     # Cross-check: the reference run's overall matrix must reproduce the suite exactly.
-    suite_report = seg_suite.result(EvalStage.TEST)
-    own_miou, own_acc = _miou_acc(confusion[args.reference][:, 0].sum(axis=0))
-    if abs(suite_report["mIoU"] - own_miou) > 1e-9 or abs(suite_report["acc"] - own_acc) > 1e-9:
-        raise AssertionError(
-            f"Confusion bookkeeping disagrees with Segmentation3DMetricSuite: "
-            f"{own_miou:.6f}/{own_acc:.6f} vs {suite_report['mIoU']:.6f}/{suite_report['acc']:.6f}"
-        )
+    if do_seg:
+        suite_report = seg_suite.result(EvalStage.TEST)
+        own_miou, own_acc = _miou_acc(confusion[args.reference][:, 0].sum(axis=0))
+        if abs(suite_report["mIoU"] - own_miou) > 1e-9 or abs(suite_report["acc"] - own_acc) > 1e-9:
+            raise AssertionError(
+                f"Confusion bookkeeping disagrees with Segmentation3DMetricSuite: "
+                f"{own_miou:.6f}/{own_acc:.6f} vs {suite_report['mIoU']:.6f}/{suite_report['acc']:.6f}"
+            )
 
     def seg_metrics(matrix: np.ndarray) -> dict[str, float]:
         state = ConfusionState(
@@ -913,50 +978,64 @@ def cmd_score(args: argparse.Namespace) -> None:
 
     results: dict[str, Any] = {}
     for name in runs:
-        total = confusion[name].sum(axis=0)
-        seg: dict[str, Any] = {"overall": seg_metrics(total[0]), "ranges": {}}
-        for slot, metric_range in enumerate(seg_ranges, start=1):
-            suffix = range_suffix(
-                MetricRange(
-                    metric_range["name"], metric_range["min_distance"], metric_range["max_distance"]
+        seg: dict[str, Any] | None = None
+        if do_seg:
+            total = confusion[name].sum(axis=0)
+            seg = {"overall": seg_metrics(total[0]), "ranges": {}}
+            for slot, metric_range in enumerate(seg_ranges, start=1):
+                suffix = range_suffix(
+                    MetricRange(
+                        metric_range["name"],
+                        metric_range["min_distance"],
+                        metric_range["max_distance"],
+                    )
                 )
+                seg["ranges"][suffix] = seg_metrics(total[slot])
+            seg["labeled_points"] = int(total[0].sum())
+        det: dict[str, Any] = {}
+        det_seconds = 0.0
+        if do_det:
+            tick = time.perf_counter()
+            det = _detection_report(detection, detections[name], full=True)
+            det_seconds = time.perf_counter() - tick
+            det["predictions_total"] = int(
+                sum(int(p["scores_3d"].numel()) for p, _ in detections[name])
             )
-            seg["ranges"][suffix] = seg_metrics(total[slot])
-        seg["labeled_points"] = int(total[0].sum())
-        tick = time.perf_counter()
-        det = _detection_report(detection, detections[name], full=True)
-        det_seconds = time.perf_counter() - tick
-        det["predictions_total"] = int(
-            sum(int(p["scores_3d"].numel()) for p, _ in detections[name])
-        )
-        det["gt_total"] = int(sum(int(t["boxes"].shape[0]) for _, t in detections[name]))
+            det["gt_total"] = int(sum(int(t["boxes"].shape[0]) for _, t in detections[name]))
         results[name] = {"segmentation": seg, "detection": det, "run": run_meta[name]}
-        print(
-            f"{name:>14s}  mIoU {seg['overall']['mIoU']:.4f}  acc {seg['overall']['acc']:.4f}  "
-            f"mAP {det.get('mAP', float('nan')):.4f}  (det scoring {det_seconds:.0f}s)",
-            flush=True,
+        seg_text = (
+            f"mIoU {seg['overall']['mIoU']:.4f}  acc {seg['overall']['acc']:.4f}" if seg else ""
         )
+        det_text = (
+            f"mAP {det.get('mAP', float('nan')):.4f}  (det scoring {det_seconds:.0f}s)"
+            if do_det
+            else ""
+        )
+        print(f"{name:>14s}  {seg_text}  {det_text}", flush=True)
 
     # Cluster bootstrap over scenes: paired deltas against the reference.
     rng = np.random.default_rng(args.seed)
     scene_index = np.asarray([scene_of[entry["index"]] for entry in frames])
-    per_scene = {
-        name: np.stack([confusion[name][scene_index == s].sum(axis=0) for s in range(len(scenes))])
-        for name in runs
-    }
     draws = rng.integers(0, len(scenes), size=(args.bootstrap, len(scenes)))
     seg_boot = {name: np.zeros((args.bootstrap, 2)) for name in runs}
-    for b in range(args.bootstrap):
-        counts = np.bincount(draws[b], minlength=len(scenes))
-        for name in runs:
-            matrix = np.tensordot(counts, per_scene[name][:, 0], axes=(0, 0))
-            seg_boot[name][b] = _miou_acc(matrix)
+    if do_seg:
+        per_scene = {
+            name: np.stack(
+                [confusion[name][scene_index == s].sum(axis=0) for s in range(len(scenes))]
+            )
+            for name in runs
+        }
+        for b in range(args.bootstrap):
+            counts = np.bincount(draws[b], minlength=len(scenes))
+            for name in runs:
+                matrix = np.tensordot(counts, per_scene[name][:, 0], axes=(0, 0))
+                seg_boot[name][b] = _miou_acc(matrix)
     det_boot = {name: np.full(args.det_bootstrap, np.nan) for name in runs}
     frames_by_scene = [
         [i for i, s in enumerate(scene_index) if s == scene] for scene in range(len(scenes))
     ]
     tick = time.perf_counter()
-    for b in range(args.det_bootstrap):
+    for b in range(args.det_bootstrap if do_det else 0):
         chosen = [i for scene in draws[b % args.bootstrap] for i in frames_by_scene[scene]]
         for name in runs:
             det_boot[name][b] = _detection_report(
@@ -972,28 +1051,25 @@ def cmd_score(args: argparse.Namespace) -> None:
     for name in runs:
         if name == args.reference:
             continue
-        d_seg = seg_boot[name] - seg_boot[args.reference]
-        d_det = det_boot[name] - det_boot[args.reference]
-        deltas[name] = {
-            "mIoU": {
-                "delta": results[name]["segmentation"]["overall"]["mIoU"]
-                - results[args.reference]["segmentation"]["overall"]["mIoU"],
-                "ci95": _percentile_interval(d_seg[:, 0]),
-            },
-            "acc": {
-                "delta": results[name]["segmentation"]["overall"]["acc"]
-                - results[args.reference]["segmentation"]["overall"]["acc"],
-                "ci95": _percentile_interval(d_seg[:, 1]),
-            },
-            "mAP": {
+        deltas[name] = {}
+        if do_seg:
+            d_seg = seg_boot[name] - seg_boot[args.reference]
+            for column, key in enumerate(("mIoU", "acc")):
+                deltas[name][key] = {
+                    "delta": results[name]["segmentation"]["overall"][key]
+                    - results[args.reference]["segmentation"]["overall"][key],
+                    "ci95": _percentile_interval(d_seg[:, column]),
+                }
+        if do_det:
+            deltas[name]["mAP"] = {
                 "delta": results[name]["detection"].get("mAP", float("nan"))
                 - results[args.reference]["detection"].get("mAP", float("nan")),
-                "ci95": _percentile_interval(d_det),
-            },
-        }
+                "ci95": _percentile_interval(det_boot[name] - det_boot[args.reference]),
+            }
 
     report = {
         "reference": args.reference,
+        "tasks": sorted(tasks),
         "frames": len(frames),
         "scenes": len(scenes),
         "frame_indices": [entry["index"] for entry in frames],
@@ -1017,14 +1093,21 @@ def cmd_score(args: argparse.Namespace) -> None:
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=1, default=str) + "\n")
-    print(f"\nreference {args.reference} · {len(frames)} frames · {len(scenes)} scenes")
+    print(
+        f"\nreference {args.reference} · {len(frames)} frames · {len(scenes)} scenes · "
+        f"{', '.join(sorted(tasks))}"
+    )
     for name, delta in deltas.items():
-        miou, acc, mean_ap = delta["mIoU"], delta["acc"], delta["mAP"]
-        print(
-            f"{name:>14s}  ΔmIoU {miou['delta']:+.4f} [{miou['ci95'][0]:+.4f}, {miou['ci95'][1]:+.4f}]"
-            f"  Δacc {acc['delta']:+.4f}"
-            f"  ΔmAP {mean_ap['delta']:+.4f} [{mean_ap['ci95'][0]:+.4f}, {mean_ap['ci95'][1]:+.4f}]"
-        )
+        parts = []
+        for key, label in (("mIoU", "ΔmIoU"), ("mAP", "ΔmAP")):
+            if key in delta:
+                value = delta[key]
+                parts.append(
+                    f"{label} {value['delta']:+.4f} [{value['ci95'][0]:+.4f}, {value['ci95'][1]:+.4f}]"
+                )
+            if key == "mIoU" and "acc" in delta:
+                parts.append(f"Δacc {delta['acc']['delta']:+.4f}")
+        print(f"{name:>14s}  " + "  ".join(parts))
     print(f"wrote {args.output}")
 
 
@@ -1047,6 +1130,17 @@ def main() -> None:
     prepare.add_argument("--max-frames", type=int)
     prepare.add_argument("--frame-stride", type=int, default=1)
     prepare.add_argument("--resume", action="store_true", help="Skip frames already in the cache")
+    prepare.add_argument(
+        "--exclude-calibration-manifest",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="MANIFEST",
+        help=(
+            "prepare_calibration.py manifest.json; frames from scenes that supplied "
+            "calibration batches are left out of the cache. Repeatable"
+        ),
+    )
     prepare.set_defaults(func=cmd_prepare)
 
     infer = sub.add_parser("infer", help="Run one set of ONNX graphs over the cache")
@@ -1060,6 +1154,16 @@ def main() -> None:
     infer.add_argument("--workspace-gib", type=int, default=8)
     infer.add_argument("--reuse-engines", action="store_true")
     infer.add_argument("--max-frames", type=int)
+    infer.add_argument(
+        "--stage-model-dir",
+        action="append",
+        default=[],
+        metavar="STAGE=DIR",
+        help=(
+            "Take one stage's graph (encoder, seg3d_head or det3d_head) from another "
+            "directory; repeatable. Mixed pipelines attribute a loss to a stage."
+        ),
+    )
     infer.add_argument(
         "--max-voxels",
         type=int,
@@ -1087,6 +1191,16 @@ def main() -> None:
     )
     score.add_argument("--seed", type=int, default=20260916)
     score.add_argument("--max-frames", type=int)
+    score.add_argument(
+        "--tasks",
+        choices=("auto", "segmentation", "detection"),
+        default="auto",
+        help=(
+            "Which task to score; 'auto' scores every task the cache's manifest lists "
+            "under label_tasks (a lidarseg database has point labels only, a detection "
+            "database boxes only)"
+        ),
+    )
     score.set_defaults(func=cmd_score)
 
     args = parser.parse_args()

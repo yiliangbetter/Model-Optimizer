@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -117,3 +118,30 @@ def test_profile_batches_take_feature_rows_from_the_stage_counts():
     batches = _EVAL._profile_batches(manifest, "seg3d_head", onnx_inputs)
     assert [batch["point_feat_1"].shape for batch in batches] == [(40, 64), (80, 64)]
     assert [batch["pooling_cluster_0"].shape for batch in batches] == [(100,), (200,)]
+
+
+def test_calibration_scenes_collects_dataset_scene_pairs(tmp_path):
+    first = tmp_path / "a.json"
+    second = tmp_path / "b.json"
+    first.write_text(
+        json.dumps(
+            {
+                "frames": [
+                    {"dataset": "db_j6gen2_v1", "scene": "s1", "sweep": "00000.pcd.bin"},
+                    {"dataset": "db_j6gen2_v1", "scene": "s1", "sweep": "00020.pcd.bin"},
+                ]
+            }
+        )
+    )
+    second.write_text(json.dumps({"frames": [{"dataset": "db_j6gen2_v2", "scene": "s9"}]}))
+    assert _EVAL._calibration_scenes([first, second]) == {"db_j6gen2_v1/s1", "db_j6gen2_v2/s9"}
+    assert _EVAL._calibration_scenes([]) == set()
+
+
+def test_model_files_can_be_restricted_to_one_stage(tmp_path):
+    (tmp_path / "ptv3_det3d_head.int8.onnx").write_bytes(b"")
+    resolved = _EVAL.resolve_model_files(tmp_path, ["det3d_head"])
+    assert list(resolved) == ["det3d_head"]
+    assert resolved["det3d_head"].name == "ptv3_det3d_head.int8.onnx"
+    with pytest.raises(FileNotFoundError):
+        _EVAL.resolve_model_files(tmp_path)

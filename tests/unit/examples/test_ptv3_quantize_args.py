@@ -97,3 +97,35 @@ def test_autotune_settings_are_empty_without_autotune(tmp_path):
     )
     with _QUANTIZE.autotune_settings("encoder", tmp_path, args) as kwargs:
         assert kwargs == {}
+
+
+def test_nodes_to_exclude_defaults_to_empty():
+    assert _parse([]).nodes_to_exclude == []
+
+
+def test_nodes_to_exclude_accepts_several_patterns():
+    patterns = ["^/embedding/", r"^/bbox_head/(?!shared_conv/)"]
+    assert _parse(["--nodes-to-exclude", *patterns]).nodes_to_exclude == patterns
+
+
+def test_quantize_model_forwards_the_exclusions(tmp_path, monkeypatch):
+    (tmp_path / "ptv3_det3d_head.onnx").write_bytes(b"")
+    calls: list[dict] = []
+    monkeypatch.setattr(_QUANTIZE, "FrameCalibrationReader", _FakeReader)
+    monkeypatch.setattr(_QUANTIZE, "quantize", lambda **kwargs: calls.append(kwargs))
+    args = _QUANTIZE.Args(
+        model_dir=tmp_path,
+        calibration_dir=tmp_path,
+        output_dir=tmp_path,
+        models=["det3d_head"],
+        quantize_mode="int8",
+        calibration_method="entropy",
+        nodes_to_exclude=["^/bbox_head/"],
+    )
+    _QUANTIZE.quantize_model("det3d_head", args)
+    assert calls[-1]["nodes_to_exclude"] == ["^/bbox_head/"]
+    assert calls[-1]["calibration_method"] == "entropy"
+    # No patterns means the library default, not an empty list.
+    args.nodes_to_exclude = []
+    _QUANTIZE.quantize_model("det3d_head", args)
+    assert calls[-1]["nodes_to_exclude"] is None

@@ -118,7 +118,10 @@ attention blocks: without the flag their fused kernels regress 2.60× and the
 and the pipeline comes out 4.6% ahead. The flag is a **no-op on the detection
 head** — Model Optimizer finds no QK_AV partition in its TransFusion decoder, so
 the output is byte-identical either way. Pass it for every graph regardless;
-it costs nothing where it does not apply.
+it costs nothing where it does not apply. The detection head's four attention
+matmuls therefore stay INT8 unless excluded by name, and they cost 0.04 mAP on
+their own (section 12 of [`validation_plan.md`](validation_plan.md)); the
+detection-head recipe below takes them out along with the rest of `bbox_head`.
 
 Recommended, for all three graphs:
 
@@ -141,6 +144,52 @@ The source models are copied to a temporary directory before quantization:
 Model Optimizer runs shape inference through `onnx.shape_inference.infer_shapes_path`,
 which rewrites the model it is handed in place, and the deployed artifacts under
 `--model-dir` should not be modified.
+
+### Calibration method and the layers to leave in FP16
+
+`--calibration-method` defaults to `max` to match the earlier measurements in
+[`report.md`](report.md); use `entropy`. PTv3's activations are heavy-tailed,
+and `max` ranges cost the encoder 0.29 mIoU on labeled frames where `entropy`
+ranges cost 0.03 ([`validation_plan.md`](validation_plan.md) section 11).
+
+`--nodes-to-exclude REGEX...` leaves every node whose name matches in FP16
+(`re.match` against the ONNX node name), and the layer-sensitivity sweep in
+[`validation_plan.md`](validation_plan.md) section 12 says which ones matter.
+In the **encoder** the entire remaining segmentation loss is one Q/DQ pair, the
+one on the stem linear's output just before its BatchNorm: the stem mixes
+metre-scale coordinates with unit-scale intensity, and a per-tensor INT8 step
+is up to 1.8 standard deviations of the intensity channels. Excluding the stem
+(`'^/embedding/'`, 1 of 158 pairs) returns the INT8 encoder to FP16 mIoU on the
+lidarseg val split, and since the stem Gemm is never INT8 anyway it changes no
+kernel. No other stage, first or last, moves the metric, so leave them all
+INT8:
+
+```bash
+python quantize.py \
+  --calibration-dir data/ptv3_calibration_v2 --calibration-method entropy \
+  --models encoder seg3d_head --disable-mha-qdq \
+  --trt-plugins $HOME/autoware_data/plugins/libautoware_tensorrt_plugins.so \
+  --nodes-to-exclude '^/embedding/' \
+  --output-dir data/ptv3_quantized_recipe
+```
+
+In the **detection head** the loss sits inside the TransFusion `bbox_head`:
+its four attention matmuls (0.04 mAP) and its ten regression convolutions
+(0.14 mAP); the BEV neck and the dense classification path (`shared_conv`,
+`heatmap_head`, `class_encoding`, the heatmap branch) are INT8-safe. Keep
+those and exclude the rest of `bbox_head` — a negative lookahead does it in one
+pattern; `'^/bbox_head/'` is the simpler, 12-pairs-smaller alternative:
+
+```bash
+python quantize.py \
+  --calibration-dir data/ptv3_calibration_v2 --calibration-method entropy \
+  --models det3d_head --disable-mha-qdq \
+  --trt-plugins $HOME/autoware_data/plugins/libautoware_tensorrt_plugins.so \
+  --nodes-to-exclude '^/bbox_head/(?!shared_conv/|shared_norm/|shared_act/|heatmap_head/|class_encoding/|prediction_heads\.0/heatmap/)' \
+  --output-dir data/ptv3_quantized_recipe
+```
+
+The segmentation head is INT8-safe as exported; it needs no exclusions.
 
 ### Letting Autotune choose the Q/DQ placement
 
@@ -281,6 +330,31 @@ aborts the process on denser frames, which the node itself avoids by dropping
 voxels over the limit. Frames within a scene are near-duplicates, so every
 interval resamples scenes, not frames; the effective sample size is the scene
 count (14 on val).
+
+The T4dataset databases with official splits label one task each:
+`db_j6gen2_semaseg_v1` carries lidarseg labels and no boxes
+(`info/lidarseg/t4dataset_j6gen2_lidarseg_infos_val.pkl`), the `db_j6gen2_v*`
+detection databases carry boxes and no point labels
+(`info/detection3d/t4dataset_j6gen2_infos_val.pkl`). Prepare one cache per
+database; `prepare` records which tasks the split labels (`label_tasks` in the
+manifest) and `score` follows it, so a detection database is never scored as if
+every point were unlabeled. `--exclude-calibration-manifest` drops frames from
+scenes that supplied calibration batches, and `--frame-stride` thins the
+near-duplicate frames within a scene:
+
+```bash
+python evaluate_labeled.py prepare \
+  --split-info /mnt/qnapdata/t4dataset/info/detection3d/t4dataset_j6gen2_infos_val.pkl \
+  --dataset-root /mnt/qnapdata/t4dataset --autoware-ml-root $AML \
+  --output-dir data/ptv3_eval_det_val --frame-stride 5 \
+  --exclude-calibration-manifest data/ptv3_calibration_v2/manifest.json
+```
+
+These databases sit at the calibration pool's density (84k–169k voxels per
+frame), so no frame hits the plugin limit, and their val splits hold 36
+(lidarseg) and 98 (detection) scenes against the 12 usable ones of the
+`segdet3d` subset. Section 12 of [`validation_plan.md`](validation_plan.md) is
+the layer-sensitivity sweep run on them.
 
 ## TensorRT benchmark comparison
 
